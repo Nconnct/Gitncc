@@ -189,6 +189,9 @@ fun GitHubScreen(
                         onSignInToken = onSignInToken,
                         onStartDeviceFlow = onStartDeviceFlow,
                         onCancelDeviceFlow = onCancelDeviceFlow,
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
                     )
                 } else {
                     OutlinedTextField(
@@ -286,6 +289,7 @@ fun GitHubSignInCard(
     onSignInToken: (String) -> Unit,
     onStartDeviceFlow: (String) -> Unit,
     onCancelDeviceFlow: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -294,9 +298,8 @@ fun GitHubSignInCard(
     var showDeviceFlow by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
