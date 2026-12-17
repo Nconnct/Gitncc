@@ -12,6 +12,7 @@ import com.example.editor.DiagnosticSeverity
 import com.example.editor.LanguageRegistry
 import com.example.editor.SandboxRunner
 import com.example.git.GitEngine
+import com.example.sync.LocalFolderBridge
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -186,6 +187,16 @@ class GitNconnectUnitTest {
         assertTrue(deps.any { it.name == "fastapi" })
         assertTrue(deps.any { it.name == "OpenSSL" })
         assertTrue(deps.any { it.name == "react" })
+    }
+
+    @Test
+    fun safMimeType_preservesCodeFileExtensionsWithoutTxtSuffix() {
+        assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("file.py"))
+        assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("main.cpp"))
+        assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("schema.sql"))
+        assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("App.tsx"))
+        assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("README.md"))
+        assertEquals("text/plain", LocalFolderBridge.guessMimeType("notes.txt"))
     }
 
     private fun buildTestGgufHeader(

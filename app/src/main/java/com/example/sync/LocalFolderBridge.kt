@@ -87,6 +87,13 @@ class LocalFolderBridge(private val context: Context) {
 
             // 1. Copy new or changed files from SAF folder -> Git working tree
             for ((relPath, safEntry) in safFiles) {
+                // Skip stray '<name>.<ext>.txt' SAF artifacts when '<name>.<ext>' is already tracked in repo
+                if (relPath.endsWith(".txt", ignoreCase = true) && !repoFiles.containsKey(relPath)) {
+                    val baseWithoutTxt = relPath.removeSuffix(".txt")
+                    if (baseWithoutTxt.contains('.') && repoFiles.containsKey(baseWithoutTxt)) {
+                        continue
+                    }
+                }
                 val safBytes = readSafBytes(treeUri, safEntry.documentId) ?: continue
                 val safHash = sha256Hex(safBytes)
                 val prev = previousState.files[relPath]
@@ -147,13 +154,37 @@ class LocalFolderBridge(private val context: Context) {
             var copiedToFolder = 0
             var deletedFromFolder = 0
 
-            // 1. Copy repo files -> SAF folder if new or changed
+            // 1. Copy repo files -> SAF folder if new or changed (and repair stray *.ext.txt duplicates)
             for ((relPath, repoFile) in repoFiles) {
                 val repoBytes = repoFile.readBytes()
                 val repoHash = sha256Hex(repoBytes)
-                val existingSaf = safFiles[relPath]
+                var existingSaf = safFiles[relPath]
 
                 if (existingSaf == null) {
+                    val strayTxtPath = "$relPath.txt"
+                    val straySaf = if (!repoFiles.containsKey(strayTxtPath) && relPath.contains('.')) {
+                        safFiles[strayTxtPath]
+                    } else null
+
+                    if (straySaf != null) {
+                        val strayUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, straySaf.documentId)
+                        val renamedUri = runCatching {
+                            DocumentsContract.renameDocument(
+                                context.contentResolver,
+                                strayUri,
+                                relPath.substringAfterLast('/'),
+                            )
+                        }.getOrNull()
+                        if (renamedUri != null) {
+                            val renamedId = DocumentsContract.getDocumentId(renamedUri)
+                            overwriteSafFile(treeUri, renamedId, repoBytes)
+                            copiedToFolder++
+                            continue
+                        } else {
+                            runCatching { DocumentsContract.deleteDocument(context.contentResolver, strayUri) }
+                        }
+                    }
+
                     writeSafFile(treeUri, relPath, repoBytes)
                     copiedToFolder++
                 } else {
@@ -302,15 +333,41 @@ class LocalFolderBridge(private val context: Context) {
         val parentDocId = ensureSafDirectory(treeUri, parts.dropLast(1))
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
         val mime = guessMimeType(fileName)
-        val createdUri = DocumentsContract.createDocument(
+        var targetUri = DocumentsContract.createDocument(
             context.contentResolver,
             parentUri,
             mime,
             fileName,
         ) ?: return
-        context.contentResolver.openOutputStream(createdUri, "wt")?.use { out ->
+
+        // Guard against Android ExternalStorageProvider appending .txt to code files
+        val createdName = queryDisplayName(targetUri)
+        if (createdName != null && createdName != fileName) {
+            targetUri = runCatching {
+                DocumentsContract.renameDocument(context.contentResolver, targetUri, fileName)
+            }.getOrNull() ?: targetUri
+        }
+
+        val stream = runCatching {
+            context.contentResolver.openOutputStream(targetUri, "wt")
+        }.getOrNull() ?: context.contentResolver.openOutputStream(targetUri, "w")
+        stream?.use { out ->
             out.write(bytes)
         }
+    }
+
+    private fun queryDisplayName(docUri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun overwriteSafFile(treeUri: Uri, documentId: String, bytes: ByteArray) {
@@ -374,15 +431,22 @@ class LocalFolderBridge(private val context: Context) {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun guessMimeType(name: String): String {
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return when (ext) {
-            "md", "txt", "kt", "java", "py", "js", "ts", "rs", "c", "cpp", "h", "xml", "yml", "yaml", "toml", "gradle", "kts" -> "text/plain"
-            "json" -> "application/json"
-            "html" -> "text/html"
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            else -> "application/octet-stream"
+    companion object {
+        /**
+         * Returns "text/plain" ONLY for actual .txt/.log files.
+         * Source code files (.py, .c, .cpp, .sql, .js, .ts, .kt, etc.) use
+         * "application/octet-stream" so Android ExternalStorageProvider never appends ".txt".
+         */
+        fun guessMimeType(name: String): String {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "txt", "log" -> "text/plain"
+                "json" -> "application/json"
+                "html", "htm" -> "text/html"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                else -> "application/octet-stream"
+            }
         }
     }
 }

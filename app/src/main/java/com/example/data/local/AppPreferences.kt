@@ -103,6 +103,12 @@ class AppPreferences(private val context: Context) {
         }
     }
 
+    suspend fun saveGitHubOAuthClientId(clientId: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_CLIENT_ID] = clientId.trim()
+        }
+    }
+
     suspend fun saveGitHubProfile(
         login: String,
         displayName: String,

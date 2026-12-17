@@ -177,8 +177,12 @@ class GitNconnectRepository(private val context: Context) {
         return githubApi.createRepository(token, name, description, isPrivate, autoInit = true)
     }
 
-    suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> =
-        githubApi.requestDeviceCode(clientId)
+    suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> {
+        val cleanId = clientId.trim()
+        val res = githubApi.requestDeviceCode(cleanId)
+        res.onSuccess { prefs.saveGitHubOAuthClientId(cleanId) }
+        return res
+    }
 
     suspend fun pollGitHubDeviceToken(clientId: String, deviceCode: String): Result<String?> =
         githubApi.pollDeviceAccessToken(clientId, deviceCode)

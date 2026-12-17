@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -295,7 +296,16 @@ fun GitHubSignInCard(
     val clipboard = LocalClipboardManager.current
     var tokenInput by remember { mutableStateOf("") }
     var clientIdInput by remember(savedClientId) { mutableStateOf(savedClientId) }
-    var showDeviceFlow by remember { mutableStateOf(false) }
+    var showTokenFallback by remember { mutableStateOf(savedClientId.isBlank()) }
+
+    // Automatically copy code and open GitHub Device Verification when OAuth code arrives
+    LaunchedEffect(githubState.activeDeviceCode?.deviceCode) {
+        val active = githubState.activeDeviceCode ?: return@LaunchedEffect
+        clipboard.setText(AnnotatedString(active.userCode))
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(active.verificationUri)))
+        }
+    }
 
     Column(
         modifier = modifier
@@ -308,94 +318,138 @@ fun GitHubSignInCard(
             shape = RoundedCornerShape(20.dp),
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Sign in to GitHub", style = MaterialTheme.typography.titleLarge)
+                Text("One-Click GitHub OAuth Login", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "Connect your GitHub account to browse all your public & private repositories, create new repos, and auto-sync them with any local storage folder on your phone.",
+                    "Connect your GitHub account to browse all public & private repositories, create repos, and sync two-way with your phone storage folder.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                FilledTonalButton(
-                    onClick = {
-                        val url = "https://github.com/settings/tokens/new?description=GitNconnect+Android&scopes=repo,read:user,user:email"
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("1. Open GitHub & Generate Token")
-                }
+                val activeCode = githubState.activeDeviceCode
+                if (activeCode != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Code copied! Paste & Authorize in GitHub:", style = MaterialTheme.typography.labelMedium)
+                            Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(activeCode.userCode))
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(activeCode.verificationUri)),
+                                        )
+                                    },
+                                ) { Text("Re-open GitHub") }
+                                TextButton(onClick = onCancelDeviceFlow) { Text("Cancel") }
+                            }
+                        }
+                    }
+                } else {
+                    if (clientIdInput.isBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                val createAppUrl =
+                                    "https://github.com/settings/applications/new" +
+                                        "?oauth_application[name]=GitNconnect" +
+                                        "&oauth_application[url]=https://github.com" +
+                                        "&oauth_application[callback_url]=gitnconnect://auth"
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(createAppUrl)))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Setup OAuth App (Tick 'Enable Device Flow')")
+                        }
+                    }
 
-                OutlinedTextField(
-                    value = tokenInput,
-                    onValueChange = { tokenInput = it },
-                    label = { Text("2. Paste GitHub Token (ghp_... / github_pat_...)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("github_token_input"),
-                )
+                    OutlinedTextField(
+                        value = clientIdInput,
+                        onValueChange = { clientIdInput = it },
+                        label = { Text("GitHub OAuth Client ID (saved once)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
-                Button(
-                    onClick = { onSignInToken(tokenInput) },
-                    enabled = tokenInput.isNotBlank() && !githubState.isLoading,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .testTag("github_signin_button"),
-                ) {
-                    Text("Sign In & Load All Repos")
+                    Button(
+                        onClick = { onStartDeviceFlow(clientIdInput) },
+                        enabled = clientIdInput.isNotBlank() && !githubState.isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("github_oneclick_oauth_button"),
+                    ) {
+                        Text("1-Click GitHub OAuth Login")
+                    }
                 }
 
                 TextButton(
-                    onClick = { showDeviceFlow = !showDeviceFlow },
+                    onClick = { showTokenFallback = !showTokenFallback },
                     modifier = Modifier.align(Alignment.End),
                 ) {
-                    Text(if (showDeviceFlow) "Hide OAuth Device Flow" else "Use GitHub OAuth Device Flow instead")
+                    Text(if (showTokenFallback) "Hide Instant Token Sign-In" else "Instant Token Sign-In (No OAuth App)")
                 }
 
-                AnimatedVisibility(visible = showDeviceFlow) {
+                AnimatedVisibility(visible = showTokenFallback) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = clientIdInput,
-                            onValueChange = { clientIdInput = it },
-                            label = { Text("GitHub OAuth App Client ID") },
-                            singleLine = true,
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                        )
-                        val activeCode = githubState.activeDeviceCode
-                        if (activeCode != null) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val url = "https://github.com/settings/tokens/new?description=GitNconnect+Android&scopes=repo,read:user,user:email"
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                },
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("Enter this code on GitHub:", style = MaterialTheme.typography.labelMedium)
-                                    Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                clipboard.setText(AnnotatedString(activeCode.userCode))
-                                                context.startActivity(
-                                                    Intent(Intent.ACTION_VIEW, Uri.parse(activeCode.verificationUri)),
-                                                )
-                                            },
-                                        ) { Text("Copy & Open GitHub") }
-                                        TextButton(onClick = onCancelDeviceFlow) { Text("Cancel") }
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Get Token")
+                            }
+                            Button(
+                                onClick = {
+                                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clip.isNotBlank()) {
+                                        tokenInput = clip
+                                        onSignInToken(clip)
+                                    } else if (tokenInput.isNotBlank()) {
+                                        onSignInToken(tokenInput)
                                     }
-                                }
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = { onStartDeviceFlow(clientIdInput) },
-                                enabled = clientIdInput.isNotBlank(),
-                                modifier = Modifier.fillMaxWidth(),
+                                },
+                                enabled = !githubState.isLoading,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("github_paste_signin_button"),
                             ) {
-                                Text("Start Device Code Login")
+                                Text("Paste & Login")
                             }
+                        }
+
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { tokenInput = it },
+                            label = { Text("Or enter token (ghp_... / github_pat_...)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("github_token_input"),
+                        )
+
+                        OutlinedButton(
+                            onClick = { onSignInToken(tokenInput) },
+                            enabled = tokenInput.isNotBlank() && !githubState.isLoading,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("github_signin_button"),
+                        ) {
+                            Text("Sign In with Token")
                         }
                     }
                 }
