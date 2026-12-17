@@ -62,15 +62,20 @@ jobs:
         run: ./gradlew :app:assembleDebug
 
       - name: Build Signed Release APK (when keystore secrets are configured)
-        if: ${{ github.event_name != 'pull_request' && secrets.RELEASE_KEYSTORE_BASE64 != '' && secrets.STORE_PASSWORD != '' && secrets.KEY_PASSWORD != '' }}
+        if: github.event_name != 'pull_request'
         env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_PATH"
-          ./gradlew :app:assembleRelease
-          rm -f "$KEYSTORE_PATH"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            ./gradlew :app:assembleRelease
+            rm -f "$KEYSTORE_PATH"
+          else
+            echo "Release keystore secrets not configured; skipping signed release APK."
+          fi
 
       - name: Collect APKs and generate SHA-256 checksums
         run: |
