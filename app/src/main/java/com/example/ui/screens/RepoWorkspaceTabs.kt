@@ -1,0 +1,757 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.NoteAdd
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.local.RepositoryEntity
+import com.example.git.FileChangeKind
+import com.example.git.GitFileChange
+import com.example.ui.RepoWorkspaceUiState
+import com.example.ui.components.UnifiedDiffViewer
+import com.example.ui.components.formatRelativeTimestamp
+import com.example.ui.theme.MonoTextStyle
+
+@Composable
+fun WorkspaceChangesTab(
+    state: RepoWorkspaceUiState,
+    onStageFile: (String) -> Unit,
+    onStageAll: () -> Unit,
+    onUnstageFile: (String) -> Unit,
+    onUpdateCommitMessage: (String) -> Unit,
+    onDraftCommitWithAi: () -> Unit,
+    onCommit: (String) -> Unit,
+    onInspectDiff: (String?) -> Unit,
+    onClearDiff: () -> Unit,
+) {
+    val status = state.status
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (status != null && (status.hasLfsFilter || status.hasCryptFilter)) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                        Text(
+                            text = ".gitattributes filter detected (${if (status.hasLfsFilter) "Git LFS" else ""}${if (status.hasLfsFilter && status.hasCryptFilter) " & " else ""}${if (status.hasCryptFilter) "git-crypt" else ""}). Native filter transfer is currently In Development.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Commit Changes", style = MaterialTheme.typography.titleMedium)
+                        FilledTonalButton(
+                            onClick = onDraftCommitWithAi,
+                            modifier = Modifier.testTag("draft_ai_commit_button"),
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Draft")
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = state.draftCommitMessage,
+                        onValueChange = onUpdateCommitMessage,
+                        label = { Text("Commit message") },
+                        placeholder = { Text("feat: describe your change") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("commit_message_input"),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onInspectDiff(null) },
+                            enabled = status != null && !status.isClean,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.Difference, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Full Diff")
+                        }
+                        Button(
+                            onClick = { onCommit(state.draftCommitMessage) },
+                            enabled = state.draftCommitMessage.isNotBlank() && status != null && !status.isClean,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("commit_submit_button"),
+                        ) {
+                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Commit")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.activeDiffPath != null) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Diff: ${state.activeDiffPath}",
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = onClearDiff) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close diff")
+                        }
+                    }
+                    UnifiedDiffViewer(diffText = state.activeDiffText)
+                }
+            }
+        }
+
+        if (status == null || status.isClean) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(32.dp),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text("Working tree clean", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Edit files in the Files tab to see live status and diffs here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        } else {
+            if (status.staged.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Staged (${status.staged.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                items(status.staged, key = { "staged_${it.path}" }) { item ->
+                    ChangeRow(
+                        change = item,
+                        onToggleStage = { onUnstageFile(item.path) },
+                        onInspect = { onInspectDiff(item.path) },
+                    )
+                }
+            }
+
+            if (status.unstaged.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Unstaged (${status.unstaged.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                        TextButton(
+                            onClick = onStageAll,
+                            modifier = Modifier.testTag("stage_all_button"),
+                        ) {
+                            Text("Stage All")
+                        }
+                    }
+                }
+                items(status.unstaged, key = { "unstaged_${it.path}" }) { item ->
+                    ChangeRow(
+                        change = item,
+                        onToggleStage = { onStageFile(item.path) },
+                        onInspect = { onInspectDiff(item.path) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeRow(
+    change: GitFileChange,
+    onToggleStage: () -> Unit,
+    onInspect: () -> Unit,
+) {
+    val badgeColor = when (change.kind) {
+        FileChangeKind.ADDED, FileChangeKind.UNTRACKED -> MaterialTheme.colorScheme.primary
+        FileChangeKind.MODIFIED -> MaterialTheme.colorScheme.tertiary
+        FileChangeKind.DELETED, FileChangeKind.CONFLICTING -> MaterialTheme.colorScheme.error
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onInspect),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                color = badgeColor.copy(alpha = 0.16f),
+                shape = RoundedCornerShape(6.dp),
+            ) {
+                Text(
+                    text = change.kind.name.take(1),
+                    style = MonoTextStyle,
+                    color = badgeColor,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = change.path,
+                style = MonoTextStyle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onToggleStage) {
+                Icon(
+                    imageVector = if (change.staged) Icons.Rounded.Remove else Icons.Rounded.Add,
+                    contentDescription = if (change.staged) "Unstage file" else "Stage file",
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun WorkspaceFilesTab(
+    state: RepoWorkspaceUiState,
+    onNavigateDirectory: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onUpdateOpenFile: (String) -> Unit,
+    onSaveOpenFile: () -> Unit,
+    onCloseEditor: () -> Unit,
+    onCreateFile: (String) -> Unit,
+    onCreateFolder: (String) -> Unit,
+    onDeleteEntry: (String) -> Unit,
+) {
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newEntryName by remember { mutableStateOf("") }
+
+    if (state.openFilePath != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onCloseEditor) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close editor")
+                }
+                Text(
+                    text = state.openFilePath + if (state.isFileDirty) " *" else "",
+                    style = MonoTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = onSaveOpenFile,
+                    enabled = state.isFileDirty,
+                    modifier = Modifier.testTag("save_file_button"),
+                ) {
+                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Save")
+                }
+            }
+            OutlinedTextField(
+                value = state.openFileContent,
+                onValueChange = onUpdateOpenFile,
+                textStyle = MonoTextStyle,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .testTag("code_editor_input"),
+            )
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                if (state.currentSubPath.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            val parent = state.currentSubPath.substringBeforeLast('/', "")
+                            onNavigateDirectory(parent)
+                        },
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Parent folder")
+                    }
+                }
+                Text(
+                    text = "/" + state.currentSubPath,
+                    style = MonoTextStyle,
+                    color = MaterialTheme.colorScheme.secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row {
+                IconButton(
+                    onClick = {
+                        newEntryName = ""
+                        showNewFileDialog = true
+                    },
+                    modifier = Modifier.testTag("new_file_button"),
+                ) {
+                    Icon(Icons.Rounded.NoteAdd, contentDescription = "New file")
+                }
+                IconButton(
+                    onClick = {
+                        newEntryName = ""
+                        showNewFolderDialog = true
+                    },
+                    modifier = Modifier.testTag("new_folder_button"),
+                ) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = "New folder")
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(state.files, key = { it.relativePath }) { entry ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            if (entry.isDirectory) onNavigateDirectory(entry.relativePath)
+                            else onOpenFile(entry.relativePath)
+                        },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
+                            contentDescription = null,
+                            tint = if (entry.isDirectory) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(entry.name, style = MaterialTheme.typography.titleSmall)
+                            if (!entry.isDirectory) {
+                                Text(
+                                    "${entry.sizeBytes} bytes",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        IconButton(onClick = { onDeleteEntry(entry.relativePath) }) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete ${entry.name}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showNewFileDialog || showNewFolderDialog) {
+        val isFile = showNewFileDialog
+        AlertDialog(
+            onDismissRequest = {
+                showNewFileDialog = false
+                showNewFolderDialog = false
+            },
+            title = { Text(if (isFile) "New File" else "New Folder") },
+            text = {
+                OutlinedTextField(
+                    value = newEntryName,
+                    onValueChange = { newEntryName = it },
+                    label = { Text(if (isFile) "Filename (e.g. notes.md)" else "Folder name") },
+                    singleLine = true,
+                    modifier = Modifier.testTag("new_entry_name_input"),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (isFile) onCreateFile(newEntryName) else onCreateFolder(newEntryName)
+                        showNewFileDialog = false
+                        showNewFolderDialog = false
+                    },
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showNewFileDialog = false
+                        showNewFolderDialog = false
+                    },
+                ) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+fun WorkspaceHistoryAndConfigTab(
+    repo: RepositoryEntity,
+    state: RepoWorkspaceUiState,
+    onInspectCommitDiff: (String) -> Unit,
+    onCreateBranch: (String) -> Unit,
+    onCheckoutBranch: (String) -> Unit,
+    onUpdateRepoConfig: (
+        autoSync: Boolean,
+        intervalMinutes: Int,
+        wifiOnly: Boolean,
+        remoteUrl: String,
+        username: String,
+        newToken: String?,
+    ) -> Unit,
+) {
+    var newBranchName by remember { mutableStateOf("") }
+    var autoSync by remember(repo.id, repo.autoSyncEnabled) { mutableStateOf(repo.autoSyncEnabled) }
+    var intervalMinutes by remember(repo.id, repo.syncIntervalMinutes) { mutableIntStateOf(repo.syncIntervalMinutes) }
+    var wifiOnly by remember(repo.id, repo.wifiOnly) { mutableStateOf(repo.wifiOnly) }
+    var remoteUrl by remember(repo.id, repo.remoteUrl) { mutableStateOf(repo.remoteUrl) }
+    var username by remember(repo.id, repo.username) { mutableStateOf(repo.username) }
+    var newToken by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // Branch management
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(18.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Branches", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = newBranchName,
+                        onValueChange = { newBranchName = it },
+                        label = { Text("New branch name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            onCreateBranch(newBranchName)
+                            newBranchName = ""
+                        },
+                        enabled = newBranchName.isNotBlank(),
+                    ) { Text("Create") }
+                }
+
+                state.branches.forEach { b ->
+                    Surface(
+                        color = if (b.isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = !b.isCurrent) { onCheckoutBranch(b.shortName) },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(b.shortName, style = MonoTextStyle)
+                            Text(
+                                text = if (b.isCurrent) "ACTIVE" else if (b.isRemote) "REMOTE" else "SWITCH",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (b.isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Commit history
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(18.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Commit History (${state.commits.size})", style = MaterialTheme.typography.titleMedium)
+                if (state.commits.isEmpty()) {
+                    Text(
+                        "No commits yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    state.commits.take(25).forEach { c ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onInspectCommitDiff(c.sha) },
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(c.shortSha, style = MonoTextStyle, color = MaterialTheme.colorScheme.secondary)
+                                    Text(
+                                        formatRelativeTimestamp(c.timestampMs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(c.message, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "${c.authorName} <${c.authorEmail}>",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (state.selectedCommitSha == c.sha) {
+                                    Spacer(Modifier.height(8.dp))
+                                    UnifiedDiffViewer(diffText = state.selectedCommitDiff)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sync & Remote config
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(18.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Sync & Remote Configuration", style = MaterialTheme.typography.titleMedium)
+                OutlinedTextField(
+                    value = remoteUrl,
+                    onValueChange = { remoteUrl = it },
+                    label = { Text("Origin remote URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = newToken,
+                        onValueChange = { newToken = it },
+                        label = { Text("New PAT (blank = keep)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Background auto-sync", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Wi-Fi only constraint", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = wifiOnly, onCheckedChange = { wifiOnly = it })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(15, 30, 60, 360).forEach { mins ->
+                        val label = if (mins >= 60) "${mins / 60}h" else "${mins}m"
+                        if (intervalMinutes == mins) {
+                            FilledTonalButton(onClick = { intervalMinutes = mins }, modifier = Modifier.weight(1f)) {
+                                Text(label)
+                            }
+                        } else {
+                            OutlinedButton(onClick = { intervalMinutes = mins }, modifier = Modifier.weight(1f)) {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        onUpdateRepoConfig(
+                            autoSync,
+                            intervalMinutes,
+                            wifiOnly,
+                            remoteUrl,
+                            username,
+                            newToken.takeIf { it.isNotBlank() },
+                        )
+                        newToken = ""
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Save Repository Configuration")
+                }
+            }
+        }
+    }
+}

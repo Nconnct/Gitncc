@@ -1,0 +1,93 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "gitnconnect_prefs")
+
+enum class ThemeMode {
+    SYSTEM,
+    DARK,
+    LIGHT
+}
+
+data class UserSettings(
+    val authorName: String = "GitNconnect User",
+    val authorEmail: String = "user@gitnconnect.local",
+    val aiEnabled: Boolean = true,
+    val syncNotificationsEnabled: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val githubOAuthClientId: String = "",
+    val gitlabOAuthClientId: String = "",
+    val giteaOAuthClientId: String = "",
+    val giteaInstanceUrl: String = "https://gitea.com",
+)
+
+class AppPreferences(private val context: Context) {
+    private object Keys {
+        val AUTHOR_NAME = stringPreferencesKey("author_name")
+        val AUTHOR_EMAIL = stringPreferencesKey("author_email")
+        val AI_ENABLED = booleanPreferencesKey("ai_enabled")
+        val SYNC_NOTIFICATIONS = booleanPreferencesKey("sync_notifications")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val GITHUB_CLIENT_ID = stringPreferencesKey("github_oauth_client_id")
+        val GITLAB_CLIENT_ID = stringPreferencesKey("gitlab_oauth_client_id")
+        val GITEA_CLIENT_ID = stringPreferencesKey("gitea_oauth_client_id")
+        val GITEA_INSTANCE_URL = stringPreferencesKey("gitea_instance_url")
+    }
+
+    val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
+        val themeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
+        UserSettings(
+            authorName = prefs[Keys.AUTHOR_NAME] ?: "GitNconnect User",
+            authorEmail = prefs[Keys.AUTHOR_EMAIL] ?: "user@gitnconnect.local",
+            aiEnabled = prefs[Keys.AI_ENABLED] ?: true,
+            syncNotificationsEnabled = prefs[Keys.SYNC_NOTIFICATIONS] ?: true,
+            themeMode = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK),
+            githubOAuthClientId = prefs[Keys.GITHUB_CLIENT_ID] ?: "",
+            gitlabOAuthClientId = prefs[Keys.GITLAB_CLIENT_ID] ?: "",
+            giteaOAuthClientId = prefs[Keys.GITEA_CLIENT_ID] ?: "",
+            giteaInstanceUrl = prefs[Keys.GITEA_INSTANCE_URL] ?: "https://gitea.com",
+        )
+    }
+
+    suspend fun updateAuthor(name: String, email: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTHOR_NAME] = name.trim().ifEmpty { "GitNconnect User" }
+            prefs[Keys.AUTHOR_EMAIL] = email.trim().ifEmpty { "user@gitnconnect.local" }
+        }
+    }
+
+    suspend fun setAiEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AI_ENABLED] = enabled }
+    }
+
+    suspend fun setSyncNotificationsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SYNC_NOTIFICATIONS] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun updateOAuthClients(
+        githubClientId: String,
+        gitlabClientId: String,
+        giteaClientId: String,
+        giteaInstanceUrl: String,
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_CLIENT_ID] = githubClientId.trim()
+            prefs[Keys.GITLAB_CLIENT_ID] = gitlabClientId.trim()
+            prefs[Keys.GITEA_CLIENT_ID] = giteaClientId.trim()
+            prefs[Keys.GITEA_INSTANCE_URL] = giteaInstanceUrl.trim().ifEmpty { "https://gitea.com" }
+        }
+    }
+}

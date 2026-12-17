@@ -1,0 +1,6 @@
+{
+  "name": "GitNconnect",
+  "description": "Free, ad-free Android Git client and background sync manager with local repositories, Material 3 UI, and optional local/API AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,305 @@
+package com.example
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import com.example.data.local.ThemeMode
+import com.example.ui.MainViewModel
+import com.example.ui.navigation.AiStudioRoute
+import com.example.ui.navigation.RepoWorkspaceRoute
+import com.example.ui.navigation.RepositoriesRoute
+import com.example.ui.navigation.SettingsRoute
+import com.example.ui.screens.AiStudioScreen
+import com.example.ui.screens.RepoWorkspaceScreen
+import com.example.ui.screens.RepositoriesScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.GitNconnectTheme
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: MainViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        intent?.data?.let { viewModel.handleOAuthDeepLink(it) }
+
+        setContent {
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val darkTheme = when (settings.themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+            }
+
+            GitNconnectTheme(darkTheme = darkTheme) {
+                GitNconnectAppShell(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.data?.let { viewModel.handleOAuthDeepLink(it) }
+    }
+}
+
+@Composable
+fun GitNconnectAppShell(viewModel: MainViewModel) {
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val destination = backStackEntry?.destination
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val repositories by viewModel.repositories.collectAsStateWithLifecycle()
+    val syncLogs by viewModel.syncLogs.collectAsStateWithLifecycle()
+    val aiProviders by viewModel.aiProviders.collectAsStateWithLifecycle()
+    val localModels by viewModel.localModels.collectAsStateWithLifecycle()
+    val sshKeys by viewModel.sshKeys.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val workspace by viewModel.workspace.collectAsStateWithLifecycle()
+    val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+    val isCloning by viewModel.isCloningOrCreating.collectAsStateWithLifecycle()
+    val cloneProgress by viewModel.cloneProgress.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    val showBottomBar = destination?.hasRoute<RepoWorkspaceRoute>() != true
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        bottomBar = {
+            if (showBottomBar) {
+                NavigationBar {
+                    val isRepos = destination?.hasRoute<RepositoriesRoute>() == true
+                    val isAi = destination?.hasRoute<AiStudioRoute>() == true
+                    val isSettings = destination?.hasRoute<SettingsRoute>() == true
+
+                    NavigationBarItem(
+                        selected = isRepos,
+                        onClick = {
+                            navController.navigate(RepositoriesRoute) {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = if (isRepos) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
+                                contentDescription = stringResource(R.string.nav_repositories),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_repositories)) },
+                        modifier = Modifier.testTag("nav_repositories"),
+                    )
+
+                    NavigationBarItem(
+                        selected = isAi,
+                        onClick = {
+                            navController.navigate(AiStudioRoute) {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = if (isAi) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome,
+                                contentDescription = stringResource(R.string.nav_ai_studio),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_ai_studio)) },
+                        modifier = Modifier.testTag("nav_ai_studio"),
+                    )
+
+                    NavigationBarItem(
+                        selected = isSettings,
+                        onClick = {
+                            navController.navigate(SettingsRoute) {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = if (isSettings) Icons.Rounded.Settings else Icons.Outlined.Settings,
+                                contentDescription = stringResource(R.string.nav_settings),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_settings)) },
+                        modifier = Modifier.testTag("nav_settings"),
+                    )
+                }
+            }
+        },
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = RepositoriesRoute,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            composable<RepositoriesRoute> {
+                RepositoriesScreen(
+                    repositories = repositories,
+                    syncLogs = syncLogs,
+                    isBusy = isCloning,
+                    busyMessage = cloneProgress,
+                    onOpenRepo = { repoId ->
+                        navController.navigate(RepoWorkspaceRoute(repoId))
+                    },
+                    onSyncRepo = viewModel::syncRepoNow,
+                    onSyncAll = viewModel::syncAllNow,
+                    onDeleteRepo = { id -> viewModel.deleteRepo(id) },
+                    onCloneRepo = { name, url, user, token, autoSync, interval, wifiOnly, submodules ->
+                        viewModel.cloneRemoteRepo(
+                            name = name,
+                            remoteUrl = url,
+                            username = user,
+                            token = token,
+                            autoSync = autoSync,
+                            intervalMinutes = interval,
+                            wifiOnly = wifiOnly,
+                            syncSubmodules = submodules,
+                            onCreated = { createdId ->
+                                navController.navigate(RepoWorkspaceRoute(createdId))
+                            },
+                        )
+                    },
+                    onInitLocalRepo = { name, branch, url, user, token, autoSync, interval, wifiOnly ->
+                        viewModel.initLocalRepo(
+                            name = name,
+                            defaultBranch = branch,
+                            remoteUrl = url,
+                            username = user,
+                            token = token,
+                            autoSync = autoSync,
+                            intervalMinutes = interval,
+                            wifiOnly = wifiOnly,
+                            onCreated = { createdId ->
+                                navController.navigate(RepoWorkspaceRoute(createdId))
+                            },
+                        )
+                    },
+                )
+            }
+
+            composable<RepoWorkspaceRoute> { entry ->
+                val route: RepoWorkspaceRoute = entry.toRoute()
+                RepoWorkspaceScreen(
+                    repoId = route.repoId,
+                    state = workspace,
+                    onLoadWorkspace = viewModel::loadWorkspace,
+                    onBack = { navController.popBackStack() },
+                    onSyncNow = viewModel::syncRepoNow,
+                    onPull = viewModel::pullCurrentRepo,
+                    onPush = viewModel::pushCurrentRepo,
+                    onStageFile = viewModel::stageFile,
+                    onStageAll = viewModel::stageAll,
+                    onUnstageFile = viewModel::unstageFile,
+                    onUpdateCommitMessage = viewModel::updateDraftCommitMessage,
+                    onDraftCommitWithAi = viewModel::draftCommitMessageWithAi,
+                    onCommit = viewModel::commitChanges,
+                    onInspectDiff = viewModel::inspectWorkingDiff,
+                    onClearDiff = viewModel::clearWorkingDiff,
+                    onNavigateDirectory = viewModel::navigateDirectory,
+                    onOpenFile = viewModel::openFileInEditor,
+                    onUpdateOpenFile = viewModel::updateOpenFileContent,
+                    onSaveOpenFile = viewModel::saveOpenFile,
+                    onCloseEditor = viewModel::closeEditor,
+                    onCreateFile = viewModel::createNewFile,
+                    onCreateFolder = viewModel::createNewFolder,
+                    onDeleteEntry = viewModel::deleteFileEntry,
+                    onInspectCommitDiff = viewModel::inspectCommitDiff,
+                    onCreateBranch = viewModel::createBranch,
+                    onCheckoutBranch = viewModel::checkoutBranch,
+                    onUpdateRepoConfig = viewModel::updateRepoConfig,
+                )
+            }
+
+            composable<AiStudioRoute> {
+                AiStudioScreen(
+                    aiEnabled = settings.aiEnabled,
+                    aiState = aiState,
+                    repositories = repositories,
+                    providers = aiProviders,
+                    localModels = localModels,
+                    hasAiKey = viewModel::hasAiKey,
+                    onSetAiEnabled = viewModel::setAiEnabled,
+                    onSelectRepo = viewModel::selectAiRepo,
+                    onToggleLiveDiff = viewModel::toggleIncludeLiveDiff,
+                    onSendPrompt = viewModel::sendAiPrompt,
+                    onCancelStream = viewModel::cancelAiStreaming,
+                    onClearChat = viewModel::clearAiChat,
+                    onSetActiveProvider = viewModel::setActiveAiProvider,
+                    onUpdateProvider = viewModel::updateAiProvider,
+                    onAddCustomProvider = viewModel::addCustomAiProvider,
+                    onDeleteCustomProvider = viewModel::deleteCustomAiProvider,
+                    onTestProvider = viewModel::testAiProvider,
+                    onImportGguf = viewModel::importGgufModel,
+                    onDeleteLocalModel = viewModel::deleteLocalModel,
+                )
+            }
+
+            composable<SettingsRoute> {
+                SettingsScreen(
+                    settings = settings,
+                    sshKeys = sshKeys,
+                    onUpdateAuthor = viewModel::updateAuthor,
+                    onSetSyncNotifications = viewModel::setSyncNotificationsEnabled,
+                    onSetThemeMode = viewModel::setThemeMode,
+                    onUpdateOAuthClients = viewModel::updateOAuthClients,
+                    onGenerateSshKey = viewModel::generateSshKey,
+                    onDeleteSshKey = viewModel::deleteSshKey,
+                    onExportBackup = viewModel::exportBackupToUri,
+                    onImportBackup = viewModel::importBackupFromUri,
+                    onNotifyCopied = viewModel::emitMessage,
+                )
+            }
+        }
+    }
+}

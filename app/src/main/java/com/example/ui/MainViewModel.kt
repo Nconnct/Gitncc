@@ -1,0 +1,791 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.ai.AiStreamEvent
+import com.example.ai.DeviceMemorySummary
+import com.example.data.GitNconnectRepository
+import com.example.data.local.AiProviderEntity
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.RepositoryEntity
+import com.example.data.local.SshKeyEntity
+import com.example.data.local.SyncLogEntity
+import com.example.data.local.ThemeMode
+import com.example.data.local.UserSettings
+import com.example.git.GitBranchInfo
+import com.example.git.GitCommitInfo
+import com.example.git.GitStatusSummary
+import com.example.git.RepoFileEntry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class RepoWorkspaceUiState(
+    val repo: RepositoryEntity? = null,
+    val status: GitStatusSummary? = null,
+    val commits: List<GitCommitInfo> = emptyList(),
+    val branches: List<GitBranchInfo> = emptyList(),
+    val currentSubPath: String = "",
+    val files: List<RepoFileEntry> = emptyList(),
+    val activeDiffPath: String? = null,
+    val activeDiffText: String = "",
+    val openFilePath: String? = null,
+    val openFileContent: String = "",
+    val isFileDirty: Boolean = false,
+    val isBusy: Boolean = false,
+    val busyMessage: String = "",
+    val draftCommitMessage: String = "",
+    val selectedCommitSha: String? = null,
+    val selectedCommitDiff: String = "",
+)
+
+data class AiChatMessage(
+    val id: String,
+    val isUser: Boolean,
+    val text: String,
+    val providerLabel: String = "",
+    val isError: Boolean = false,
+)
+
+data class AiStudioUiState(
+    val selectedRepoId: String? = null,
+    val includeLiveDiff: Boolean = true,
+    val messages: List<AiChatMessage> = emptyList(),
+    val isStreaming: Boolean = false,
+    val deviceMemory: DeviceMemorySummary = DeviceMemorySummary(4096L, 2048L),
+    val testResult: String? = null,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val repository = GitNconnectRepository(application)
+
+    val repositories: StateFlow<List<RepositoryEntity>> = repository.repositories
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val syncLogs: StateFlow<List<SyncLogEntity>> = repository.recentSyncLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val aiProviders: StateFlow<List<AiProviderEntity>> = repository.aiProviders
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val localModels: StateFlow<List<LocalModelEntity>> = repository.localModels
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val sshKeys: StateFlow<List<SshKeyEntity>> = repository.sshKeys
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<UserSettings> = repository.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettings())
+
+    private val _workspace = MutableStateFlow(RepoWorkspaceUiState())
+    val workspace: StateFlow<RepoWorkspaceUiState> = _workspace.asStateFlow()
+
+    private val _aiState = MutableStateFlow(
+        AiStudioUiState(deviceMemory = repository.getDeviceMemory()),
+    )
+    val aiState: StateFlow<AiStudioUiState> = _aiState.asStateFlow()
+
+    private val _isCloningOrCreating = MutableStateFlow(false)
+    val isCloningOrCreating: StateFlow<Boolean> = _isCloningOrCreating.asStateFlow()
+
+    private val _cloneProgress = MutableStateFlow("")
+    val cloneProgress: StateFlow<String> = _cloneProgress.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>()
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private var aiStreamJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            repository.ensureDefaultsSeeded()
+        }
+    }
+
+    fun emitMessage(msg: String) {
+        viewModelScope.launch { _snackbarEvents.emit(msg) }
+    }
+
+    fun handleOAuthDeepLink(uri: Uri) {
+        val code = uri.getQueryParameter("code")
+        val error = uri.getQueryParameter("error")
+        val state = uri.getQueryParameter("state")
+        if (!error.isNullOrBlank()) {
+            emitMessage("OAuth error: $error")
+        } else if (!code.isNullOrBlank()) {
+            emitMessage("OAuth callback received (${state ?: "gitnconnect://auth"}). Exchange PKCE code with your provider.")
+        }
+    }
+
+    // --- Repository Management ---
+
+    fun initLocalRepo(
+        name: String,
+        defaultBranch: String,
+        remoteUrl: String,
+        username: String,
+        token: String,
+        autoSync: Boolean,
+        intervalMinutes: Int,
+        wifiOnly: Boolean,
+        onCreated: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _isCloningOrCreating.value = true
+            _cloneProgress.value = "Initializing local repository..."
+            runCatching {
+                repository.initLocalRepository(
+                    name = name,
+                    defaultBranch = defaultBranch,
+                    remoteUrl = remoteUrl,
+                    username = username,
+                    token = token,
+                    autoSync = autoSync,
+                    intervalMinutes = intervalMinutes,
+                    wifiOnly = wifiOnly,
+                )
+            }.onSuccess { entity ->
+                emitMessage("Created ${entity.name}")
+                onCreated(entity.id)
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Failed to initialize repository")
+            }
+            _isCloningOrCreating.value = false
+            _cloneProgress.value = ""
+        }
+    }
+
+    fun cloneRemoteRepo(
+        name: String,
+        remoteUrl: String,
+        username: String,
+        token: String,
+        autoSync: Boolean,
+        intervalMinutes: Int,
+        wifiOnly: Boolean,
+        syncSubmodules: Boolean,
+        onCreated: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _isCloningOrCreating.value = true
+            _cloneProgress.value = "Connecting to remote..."
+            runCatching {
+                repository.cloneRemoteRepository(
+                    name = name,
+                    remoteUrl = remoteUrl,
+                    username = username,
+                    token = token,
+                    autoSync = autoSync,
+                    intervalMinutes = intervalMinutes,
+                    wifiOnly = wifiOnly,
+                    syncSubmodules = syncSubmodules,
+                    onProgress = { step -> _cloneProgress.value = step },
+                )
+            }.onSuccess { entity ->
+                emitMessage("Cloned ${entity.name}")
+                onCreated(entity.id)
+            }.onFailure { err ->
+                emitMessage("Clone failed: ${err.message ?: "check URL and credentials"}")
+            }
+            _isCloningOrCreating.value = false
+            _cloneProgress.value = ""
+        }
+    }
+
+    fun syncRepoNow(repoId: String) {
+        viewModelScope.launch {
+            val result = repository.syncRepository(repoId)
+            emitMessage(result.message)
+            if (_workspace.value.repo?.id == repoId) {
+                loadWorkspace(repoId)
+            }
+        }
+    }
+
+    fun syncAllNow() {
+        repository.triggerImmediateSyncAll()
+        emitMessage("Background sync queued for repositories")
+    }
+
+    fun deleteRepo(repoId: String, onDeleted: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.deleteRepository(repoId)
+            if (_workspace.value.repo?.id == repoId) {
+                _workspace.value = RepoWorkspaceUiState()
+            }
+            emitMessage("Repository deleted from device")
+            onDeleted()
+        }
+    }
+
+    // --- Active Repository Workspace ---
+
+    fun loadWorkspace(repoId: String) {
+        viewModelScope.launch {
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Loading workspace...") }
+            val repo = repository.getRepository(repoId)
+            if (repo == null) {
+                _workspace.value = RepoWorkspaceUiState()
+                return@launch
+            }
+            refreshWorkspaceInternal(repo, keepCurrentPath = true)
+        }
+    }
+
+    private suspend fun refreshWorkspaceInternal(
+        repo: RepositoryEntity,
+        keepCurrentPath: Boolean = true,
+    ) {
+        val subPath = if (keepCurrentPath) _workspace.value.currentSubPath else ""
+        val status = runCatching { repository.getStatus(repo) }.getOrNull()
+        val commits = runCatching { repository.getCommits(repo) }.getOrDefault(emptyList())
+        val branches = runCatching { repository.getBranches(repo) }.getOrDefault(emptyList())
+        val files = runCatching { repository.listFiles(repo, subPath) }.getOrDefault(emptyList())
+        val freshRepo = repository.getRepository(repo.id) ?: repo
+
+        _workspace.update {
+            it.copy(
+                repo = freshRepo,
+                status = status,
+                commits = commits,
+                branches = branches,
+                currentSubPath = subPath,
+                files = files,
+                isBusy = false,
+                busyMessage = "",
+            )
+        }
+    }
+
+    fun pullCurrentRepo() {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Pulling from origin...") }
+            val res = repository.pullRepository(repo.id)
+            emitMessage(res.message)
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun pushCurrentRepo() {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Pushing to origin...") }
+            val res = repository.pushRepository(repo.id)
+            emitMessage(res.message)
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun stageFile(path: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.stageFile(repo, path) }
+                .onFailure { emitMessage(it.message ?: "Stage failed") }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun stageAll() {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.stageAll(repo) }
+                .onFailure { emitMessage(it.message ?: "Stage all failed") }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun unstageFile(path: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.unstageFile(repo, path) }
+                .onFailure { emitMessage(it.message ?: "Unstage failed") }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun updateDraftCommitMessage(msg: String) {
+        _workspace.update { it.copy(draftCommitMessage = msg) }
+    }
+
+    fun draftCommitMessageWithAi() {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            val draft = runCatching { repository.draftCommitMessage(repo) }
+                .getOrElse { "chore: update workspace" }
+            _workspace.update { it.copy(draftCommitMessage = draft) }
+        }
+    }
+
+    fun commitChanges(message: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            if (message.isBlank()) {
+                emitMessage("Enter a commit message first")
+                return@launch
+            }
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Creating commit...") }
+            runCatching {
+                val status = repository.getStatus(repo)
+                if (status.staged.isEmpty() && status.unstaged.isNotEmpty()) {
+                    repository.stageAll(repo)
+                }
+                repository.commit(repo, message)
+            }.onSuccess { info ->
+                _workspace.update {
+                    it.copy(draftCommitMessage = "", activeDiffText = "", activeDiffPath = null)
+                }
+                emitMessage("Committed ${info.shortSha}")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Commit failed")
+            }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun inspectWorkingDiff(path: String?) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            val diff = runCatching { repository.getWorkingDiff(repo, path) }
+                .getOrElse { "Unable to generate diff: ${it.message}" }
+            _workspace.update {
+                it.copy(
+                    activeDiffPath = path ?: "All pending changes",
+                    activeDiffText = diff.ifBlank { "No textual diff available." },
+                )
+            }
+        }
+    }
+
+    fun clearWorkingDiff() {
+        _workspace.update { it.copy(activeDiffPath = null, activeDiffText = "") }
+    }
+
+    fun inspectCommitDiff(sha: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            if (_workspace.value.selectedCommitSha == sha) {
+                _workspace.update { it.copy(selectedCommitSha = null, selectedCommitDiff = "") }
+                return@launch
+            }
+            val diff = runCatching { repository.getCommitDiff(repo, sha) }
+                .getOrElse { "Unable to load commit diff: ${it.message}" }
+            _workspace.update {
+                it.copy(
+                    selectedCommitSha = sha,
+                    selectedCommitDiff = diff.ifBlank { "Initial or empty commit diff." },
+                )
+            }
+        }
+    }
+
+    fun createBranch(branchName: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.createBranch(repo, branchName) }
+                .onSuccess { emitMessage("Switched to new branch $branchName") }
+                .onFailure { emitMessage(it.message ?: "Failed to create branch") }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun checkoutBranch(shortName: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.checkoutBranch(repo, shortName) }
+                .onSuccess { emitMessage("Checked out $shortName") }
+                .onFailure { emitMessage(it.message ?: "Checkout failed") }
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    fun navigateDirectory(subPath: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            val files = runCatching { repository.listFiles(repo, subPath) }.getOrDefault(emptyList())
+            _workspace.update { it.copy(currentSubPath = subPath, files = files) }
+        }
+    }
+
+    fun openFileInEditor(relativePath: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.readFile(repo, relativePath) }
+                .onSuccess { text ->
+                    _workspace.update {
+                        it.copy(
+                            openFilePath = relativePath,
+                            openFileContent = text,
+                            isFileDirty = false,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    emitMessage(err.message ?: "Unable to open file")
+                }
+        }
+    }
+
+    fun updateOpenFileContent(newText: String) {
+        _workspace.update { it.copy(openFileContent = newText, isFileDirty = true) }
+    }
+
+    fun saveOpenFile() {
+        val repo = _workspace.value.repo ?: return
+        val path = _workspace.value.openFilePath ?: return
+        val content = _workspace.value.openFileContent
+        viewModelScope.launch {
+            runCatching { repository.writeFile(repo, path, content) }
+                .onSuccess {
+                    _workspace.update { it.copy(isFileDirty = false) }
+                    emitMessage("Saved $path")
+                    refreshWorkspaceInternal(repo)
+                }
+                .onFailure { err ->
+                    emitMessage(err.message ?: "Save failed")
+                }
+        }
+    }
+
+    fun closeEditor() {
+        _workspace.update { it.copy(openFilePath = null, openFileContent = "", isFileDirty = false) }
+    }
+
+    fun createNewFile(fileName: String) {
+        val repo = _workspace.value.repo ?: return
+        val clean = fileName.trim().trimStart('/')
+        if (clean.isBlank()) return
+        val prefix = _workspace.value.currentSubPath
+        val relPath = if (prefix.isBlank()) clean else "$prefix/$clean"
+        viewModelScope.launch {
+            runCatching {
+                repository.writeFile(repo, relPath, "")
+            }.onSuccess {
+                refreshWorkspaceInternal(repo)
+                openFileInEditor(relPath)
+            }.onFailure { emitMessage(it.message ?: "Could not create file") }
+        }
+    }
+
+    fun createNewFolder(folderName: String) {
+        val repo = _workspace.value.repo ?: return
+        val clean = folderName.trim().trimStart('/')
+        if (clean.isBlank()) return
+        val prefix = _workspace.value.currentSubPath
+        val relPath = if (prefix.isBlank()) clean else "$prefix/$clean"
+        viewModelScope.launch {
+            runCatching { repository.createFolder(repo, relPath) }
+                .onSuccess { refreshWorkspaceInternal(repo) }
+                .onFailure { emitMessage(it.message ?: "Could not create folder") }
+        }
+    }
+
+    fun deleteFileEntry(relativePath: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            runCatching { repository.deleteWorkspaceEntry(repo, relativePath) }
+                .onSuccess {
+                    if (_workspace.value.openFilePath == relativePath) closeEditor()
+                    emitMessage("Deleted $relativePath")
+                    refreshWorkspaceInternal(repo)
+                }
+                .onFailure { emitMessage(it.message ?: "Delete failed") }
+        }
+    }
+
+    fun updateRepoConfig(
+        autoSync: Boolean,
+        intervalMinutes: Int,
+        wifiOnly: Boolean,
+        remoteUrl: String,
+        username: String,
+        newToken: String?,
+    ) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            repository.updateRepoSyncSettings(
+                repoId = repo.id,
+                autoSync = autoSync,
+                intervalMinutes = intervalMinutes,
+                wifiOnly = wifiOnly,
+                remoteUrl = remoteUrl,
+                username = username,
+                newToken = newToken,
+            )
+            emitMessage("Repository sync configuration updated")
+            refreshWorkspaceInternal(repo)
+        }
+    }
+
+    // --- AI Studio ---
+
+    fun selectAiRepo(repoId: String?) {
+        _aiState.update { it.copy(selectedRepoId = repoId) }
+    }
+
+    fun toggleIncludeLiveDiff(include: Boolean) {
+        _aiState.update { it.copy(includeLiveDiff = include) }
+    }
+
+    fun sendAiPrompt(promptText: String) {
+        val clean = promptText.trim()
+        if (clean.isBlank()) return
+        val currentSettings = settings.value
+        if (!currentSettings.aiEnabled) {
+            emitMessage("Enable AI features first in AI Studio")
+            return
+        }
+        val activeProvider = aiProviders.value.firstOrNull { it.isActive } ?: aiProviders.value.firstOrNull()
+        if (activeProvider == null) {
+            emitMessage("No AI provider configured")
+            return
+        }
+
+        aiStreamJob?.cancel()
+        val userMsgId = "u_${System.currentTimeMillis()}"
+        val assistantMsgId = "a_${System.currentTimeMillis() + 1}"
+
+        _aiState.update {
+            it.copy(
+                isStreaming = true,
+                messages = it.messages +
+                    AiChatMessage(id = userMsgId, isUser = true, text = clean) +
+                    AiChatMessage(
+                        id = assistantMsgId,
+                        isUser = false,
+                        text = "",
+                        providerLabel = activeProvider.name,
+                    ),
+            )
+        }
+
+        aiStreamJob = viewModelScope.launch {
+            val targetRepo = _aiState.value.selectedRepoId?.let { repository.getRepository(it) }
+                ?: repositories.value.firstOrNull()
+            val status = targetRepo?.let { runCatching { repository.getStatus(it) }.getOrNull() }
+            val diff = if (targetRepo != null && _aiState.value.includeLiveDiff) {
+                runCatching { repository.getWorkingDiff(targetRepo) }.getOrDefault("")
+            } else {
+                ""
+            }
+
+            val systemPrompt = "You are a concise, accurate Git & code assistant inside GitNconnect on Android. Focus on actionable Git commands, commit messages, and code diff analysis."
+            val fullPrompt = buildString {
+                if (targetRepo != null && status != null) {
+                    appendLine("Active repository: ${targetRepo.name} (branch: ${status.currentBranch})")
+                    appendLine("Staged: ${status.staged.size}, Unstaged: ${status.unstaged.size}, Conflicts: ${status.conflicts.size}")
+                    if (diff.isNotBlank()) {
+                        appendLine("Working tree diff:")
+                        appendLine(diff.take(12000))
+                    }
+                    appendLine("---")
+                }
+                append(clean)
+            }
+
+            repository.streamAiPrompt(
+                provider = activeProvider,
+                systemPrompt = systemPrompt,
+                userPrompt = fullPrompt,
+                repoStatus = status,
+                repoDiff = diff,
+            ).collect { event ->
+                when (event) {
+                    is AiStreamEvent.Token -> {
+                        _aiState.update { state ->
+                            state.copy(
+                                messages = state.messages.map { m ->
+                                    if (m.id == assistantMsgId) m.copy(text = m.text + event.text) else m
+                                },
+                            )
+                        }
+                    }
+                    is AiStreamEvent.Completed -> {
+                        _aiState.update { it.copy(isStreaming = false) }
+                    }
+                    is AiStreamEvent.Error -> {
+                        _aiState.update { state ->
+                            state.copy(
+                                isStreaming = false,
+                                messages = state.messages.map { m ->
+                                    if (m.id == assistantMsgId) {
+                                        m.copy(
+                                            text = if (m.text.isBlank()) event.message else "${m.text}\n\n[Error: ${event.message}]",
+                                            isError = true,
+                                        )
+                                    } else {
+                                        m
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            _aiState.update { it.copy(isStreaming = false) }
+        }
+    }
+
+    fun cancelAiStreaming() {
+        aiStreamJob?.cancel()
+        aiStreamJob = null
+        _aiState.update { it.copy(isStreaming = false) }
+    }
+
+    fun clearAiChat() {
+        cancelAiStreaming()
+        _aiState.update { it.copy(messages = emptyList()) }
+    }
+
+    fun setActiveAiProvider(id: String) {
+        viewModelScope.launch { repository.setActiveAiProvider(id) }
+    }
+
+    fun updateAiProvider(
+        provider: AiProviderEntity,
+        baseUrl: String,
+        modelName: String,
+        contextLimit: Int,
+        newApiKey: String?,
+    ) {
+        viewModelScope.launch {
+            repository.updateAiProviderConfig(provider, baseUrl, modelName, contextLimit, newApiKey)
+            emitMessage("Saved ${provider.name} settings")
+        }
+    }
+
+    fun addCustomAiProvider(
+        name: String,
+        baseUrl: String,
+        modelName: String,
+        apiKey: String,
+        contextLimit: Int,
+    ) {
+        viewModelScope.launch {
+            repository.addCustomAiProvider(name, baseUrl, modelName, apiKey, contextLimit)
+            emitMessage("Added custom endpoint")
+        }
+    }
+
+    fun deleteCustomAiProvider(id: String) {
+        viewModelScope.launch { repository.deleteCustomAiProvider(id) }
+    }
+
+    fun testAiProvider(provider: AiProviderEntity) {
+        viewModelScope.launch {
+            _aiState.update { it.copy(testResult = "Testing ${provider.name}...") }
+            val result = repository.testAiProvider(provider)
+            val msg = result.getOrElse { "Failed: ${it.message}" }
+            _aiState.update { it.copy(testResult = msg) }
+            emitMessage(msg)
+        }
+    }
+
+    fun hasAiKey(provider: AiProviderEntity): Boolean = repository.hasAiKey(provider)
+
+    fun importGgufModel(uri: Uri) {
+        viewModelScope.launch {
+            emitMessage("Importing and inspecting GGUF header...")
+            runCatching { repository.importGgufModel(uri) }
+                .onSuccess { model ->
+                    val statusText = if (model.isValidGguf) {
+                        "Imported valid GGUF (${model.architecture}, ${model.quantization})"
+                    } else {
+                        "Imported file (GGUF header not detected — verify file format)"
+                    }
+                    emitMessage(statusText)
+                    _aiState.update { it.copy(deviceMemory = repository.getDeviceMemory()) }
+                }
+                .onFailure { err ->
+                    emitMessage(err.message ?: "Failed to import model")
+                }
+        }
+    }
+
+    fun deleteLocalModel(model: LocalModelEntity) {
+        viewModelScope.launch {
+            repository.deleteLocalModel(model)
+            emitMessage("Removed ${model.name}")
+        }
+    }
+
+    // --- Settings, SSH & Backup ---
+
+    fun updateAuthor(name: String, email: String) {
+        viewModelScope.launch {
+            repository.updateAuthorSettings(name, email)
+            emitMessage("Updated Git author identity")
+        }
+    }
+
+    fun setAiEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setAiEnabled(enabled) }
+    }
+
+    fun setSyncNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setSyncNotificationsEnabled(enabled) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
+    }
+
+    fun updateOAuthClients(github: String, gitlab: String, gitea: String, giteaUrl: String) {
+        viewModelScope.launch {
+            repository.updateOAuthClients(github, gitlab, gitea, giteaUrl)
+            emitMessage("Saved OAuth client configuration")
+        }
+    }
+
+    fun generateSshKey(label: String) {
+        viewModelScope.launch {
+            runCatching { repository.generateSshKey(label) }
+                .onSuccess { emitMessage("Generated ${it.algorithm} SSH key") }
+                .onFailure { emitMessage(it.message ?: "Key generation failed") }
+        }
+    }
+
+    fun deleteSshKey(key: SshKeyEntity) {
+        viewModelScope.launch { repository.deleteSshKey(key) }
+    }
+
+    fun exportBackupToUri(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val jsonText = repository.exportBackupJson()
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonText.toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot open output file")
+            }.onSuccess {
+                emitMessage("Exported all repositories & AI configs (secrets excluded)")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Export failed")
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = getApplication<Application>().contentResolver.openInputStream(uri)?.use {
+                    it.bufferedReader().readText()
+                } ?: error("Cannot read backup file")
+                repository.importBackupJson(raw)
+            }.onSuccess { count ->
+                emitMessage("Restored $count repository container(s)")
+            }.onFailure { err ->
+                emitMessage("Import failed: ${err.message}")
+            }
+        }
+    }
+}
