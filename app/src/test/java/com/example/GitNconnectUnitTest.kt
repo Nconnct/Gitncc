@@ -198,6 +198,14 @@ class GitNconnectUnitTest {
         assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("README.md"))
         assertEquals("text/plain", LocalFolderBridge.guessMimeType("notes.txt"))
         assertEquals("Ov23li8xnwUGGsyZKu4L", com.example.data.local.AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID)
+
+        val ghAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Ov23li8xnwUGGsyZKu4L", "nonce123")
+        assertTrue(ghAppUrl.contains("client_id=Ov23li8xnwUGGsyZKu4L"))
+        assertTrue(ghAppUrl.contains("redirect_uri=gitnconnect%3A%2F%2Fauth"))
+        assertFalse(ghAppUrl.contains("scope="))
+
+        val oauthAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Iv1_legacy_id", "nonce123")
+        assertTrue(oauthAppUrl.contains("scope="))
     }
 
     private fun buildTestGgufHeader(

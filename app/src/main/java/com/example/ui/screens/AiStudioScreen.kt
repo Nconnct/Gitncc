@@ -3,6 +3,14 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -212,32 +220,47 @@ fun AiStudioScreen(
                         )
                     }
 
-                    when (selectedTab) {
-                        0 -> AiAssistantTab(
-                            aiState = aiState,
-                            repositories = repositories,
-                            activeProvider = activeProvider,
-                            onSelectRepo = onSelectRepo,
-                            onToggleLiveDiff = onToggleLiveDiff,
-                            onSendPrompt = onSendPrompt,
-                            onCancelStream = onCancelStream,
-                            onClearChat = onClearChat,
-                        )
-                        1 -> AiProvidersTab(
-                            providers = providers,
-                            hasAiKey = hasAiKey,
-                            onSetActive = onSetActiveProvider,
-                            onUpdateProvider = onUpdateProvider,
-                            onAddCustomProvider = onAddCustomProvider,
-                            onDeleteCustomProvider = onDeleteCustomProvider,
-                            onTestProvider = onTestProvider,
-                        )
-                        2 -> LocalGgufModelsTab(
-                            aiState = aiState,
-                            localModels = localModels,
-                            onImportClick = { ggufPicker.launch(arrayOf("*/*")) },
-                            onDeleteModel = onDeleteLocalModel,
-                        )
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = {
+                            val direction = if (targetState > initialState) 1 else -1
+                            (slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) { direction * it / 5 } +
+                                fadeIn(animationSpec = tween(190)))
+                                .togetherWith(
+                                    slideOutHorizontally(animationSpec = tween(180, easing = FastOutSlowInEasing)) { -direction * it / 6 } +
+                                        fadeOut(animationSpec = tween(150)),
+                                )
+                        },
+                        label = "aiTabContent",
+                        modifier = Modifier.weight(1f),
+                    ) { tab ->
+                        when (tab) {
+                            0 -> AiAssistantTab(
+                                aiState = aiState,
+                                repositories = repositories,
+                                activeProvider = activeProvider,
+                                onSelectRepo = onSelectRepo,
+                                onToggleLiveDiff = onToggleLiveDiff,
+                                onSendPrompt = onSendPrompt,
+                                onCancelStream = onCancelStream,
+                                onClearChat = onClearChat,
+                            )
+                            1 -> AiProvidersTab(
+                                providers = providers,
+                                hasAiKey = hasAiKey,
+                                onSetActive = onSetActiveProvider,
+                                onUpdateProvider = onUpdateProvider,
+                                onAddCustomProvider = onAddCustomProvider,
+                                onDeleteCustomProvider = onDeleteCustomProvider,
+                                onTestProvider = onTestProvider,
+                            )
+                            2 -> LocalGgufModelsTab(
+                                aiState = aiState,
+                                localModels = localModels,
+                                onImportClick = { ggufPicker.launch(arrayOf("*/*")) },
+                                onDeleteModel = onDeleteLocalModel,
+                            )
+                        }
                     }
                 }
             }

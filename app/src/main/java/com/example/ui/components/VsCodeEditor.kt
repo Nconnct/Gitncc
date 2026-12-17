@@ -2,6 +2,12 @@ package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -69,8 +75,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.editor.CodeAnalyzer
+import com.example.editor.ProblemDiagnostic
 import com.example.editor.CodeFormatter
+import com.example.editor.CodeSymbol
 import com.example.editor.CodeSyntaxVisualTransformation
+import com.example.editor.CompletionItem
 import com.example.editor.LanguageRegistry
 import com.example.editor.LanguageSpec
 import com.example.editor.ProjectDependency
@@ -78,7 +87,10 @@ import com.example.editor.SandboxRunResult
 import com.example.editor.SandboxRunner
 import com.example.ui.OpenEditorTab
 import com.example.ui.theme.MonoTextStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun VsCodeEditorWorkbench(
@@ -142,15 +154,29 @@ fun VsCodeEditorWorkbench(
     var showLanguageDialog by remember { mutableStateOf(false) }
     var runResult by remember(activePath) { mutableStateOf<SandboxRunResult?>(null) }
 
-    val problems by remember(fieldValue.text, detectedLang.id) {
-        derivedStateOf { CodeAnalyzer.analyzeDiagnostics(fieldValue.text, detectedLang) }
+    var problems by remember(activePath) { mutableStateOf<List<ProblemDiagnostic>>(emptyList()) }
+    var symbols by remember(activePath) { mutableStateOf<List<CodeSymbol>>(emptyList()) }
+    var completions by remember(activePath) { mutableStateOf<List<CompletionItem>>(emptyList()) }
+
+    LaunchedEffect(fieldValue.text, detectedLang.id) {
+        delay(160)
+        val snapshotText = fieldValue.text
+        val lang = detectedLang
+        val (diagList, symList) = withContext(Dispatchers.Default) {
+            CodeAnalyzer.analyzeDiagnostics(snapshotText, lang) to
+                CodeAnalyzer.extractSymbols(snapshotText, lang)
+        }
+        problems = diagList
+        symbols = symList
     }
-    val symbols by remember(fieldValue.text, detectedLang.id) {
-        derivedStateOf { CodeAnalyzer.extractSymbols(fieldValue.text, detectedLang) }
-    }
-    val completions by remember(fieldValue.text, fieldValue.selection, detectedLang.id) {
-        derivedStateOf {
-            CodeAnalyzer.suggestCompletions(fieldValue.text, fieldValue.selection.start, detectedLang)
+
+    LaunchedEffect(fieldValue.text, fieldValue.selection, detectedLang.id) {
+        delay(50)
+        val snapshotText = fieldValue.text
+        val cursor = fieldValue.selection.start
+        val lang = detectedLang
+        completions = withContext(Dispatchers.Default) {
+            CodeAnalyzer.suggestCompletions(snapshotText, cursor, lang)
         }
     }
 
@@ -369,7 +395,11 @@ fun VsCodeEditorWorkbench(
         }
 
         // 3. Find & Replace Bar
-        AnimatedVisibility(visible = showFindBar) {
+        AnimatedVisibility(
+            visible = showFindBar,
+            enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut(),
+        ) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier.fillMaxWidth(),
@@ -600,7 +630,11 @@ fun VsCodeEditorWorkbench(
         }
 
         // 7. Collapsible Bottom Panel (Problems / Outline / Libraries / Output)
-        AnimatedVisibility(visible = showBottomPanel) {
+        AnimatedVisibility(
+            visible = showBottomPanel,
+            enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically(spring(stiffness = Spring.StiffnessMedium)) + fadeOut(),
+        ) {
             VsCodeBottomPanel(
                 selectedPanelTab = bottomPanelTab,
                 onSelectPanelTab = { bottomPanelTab = it },

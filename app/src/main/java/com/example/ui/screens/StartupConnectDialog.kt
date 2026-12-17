@@ -72,7 +72,7 @@ fun StartupConnectSheet(
     ) -> Unit,
     onDismiss: () -> Unit,
     hasClientSecret: Boolean = false,
-    onSaveOAuthSecret: (String, String) -> Unit = { _, _ -> },
+    buildAuthorizeUrl: (String) -> String = { "" },
 ) {
     var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFolderName by remember { mutableStateOf("") }
@@ -157,7 +157,7 @@ fun StartupConnectSheet(
                     onStartDeviceFlow = onStartDeviceFlow,
                     onCancelDeviceFlow = onCancelDeviceFlow,
                     hasClientSecret = hasClientSecret,
-                    onSaveOAuthSecret = onSaveOAuthSecret,
+                    buildAuthorizeUrl = buildAuthorizeUrl,
                 )
 
                 if (selectedFolderUri != null) {

@@ -192,15 +192,18 @@ class GitNconnectRepository(private val context: Context) {
         else vault.putSecret(KEY_GITHUB_CLIENT_SECRET, secret.trim())
     }
 
-    fun hasGitHubOAuthClientSecret(): Boolean = vault.hasSecret(KEY_GITHUB_CLIENT_SECRET)
+    private fun configuredGitHubClientSecret(): String =
+        vault.getSecret(KEY_GITHUB_CLIENT_SECRET).trim()
+
+    fun hasGitHubOAuthClientSecret(): Boolean = configuredGitHubClientSecret().isNotBlank()
 
     suspend fun exchangeGitHubOAuthCode(code: String): Result<GitHubUser> {
         val clientId = prefs.settings.first().githubOAuthClientId
             .ifBlank { AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID }
-        val secret = vault.getSecret(KEY_GITHUB_CLIENT_SECRET)
+        val secret = configuredGitHubClientSecret()
         if (secret.isBlank()) {
             return Result.failure(
-                IllegalStateException("Save your GitHub OAuth Client Secret in GitHub Login settings, or use One-Click Device Flow."),
+                IllegalStateException("OAuth redirect requires a Client Secret; use Device Code or Personal Access Token sign-in."),
             )
         }
         val tokenRes = githubApi.exchangeAuthorizationCode(clientId, secret, code)

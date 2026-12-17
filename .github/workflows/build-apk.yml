@@ -49,9 +49,16 @@ jobs:
           echo "Verified: dependency graph is free of ad and billing SDKs."
 
       - name: Prepare environment and debug keystore
+        env:
+          GITHUB_OAUTH_CLIENT_SECRET: ${{ secrets.GITHUB_OAUTH_CLIENT_SECRET }}
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
+          fi
+          if [ -n "$GITHUB_OAUTH_CLIENT_SECRET" ]; then
+            grep -v '^GITHUB_OAUTH_CLIENT_SECRET=' .env > .env.tmp || true
+            mv .env.tmp .env
+            printf 'GITHUB_OAUTH_CLIENT_SECRET=%s\n' "$GITHUB_OAUTH_CLIENT_SECRET" >> .env
           fi
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then

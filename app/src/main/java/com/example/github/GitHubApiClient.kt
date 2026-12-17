@@ -209,10 +209,13 @@ class GitHubApiClient {
 
     suspend fun requestDeviceCode(clientId: String): Result<GitHubDeviceCode> = withContext(Dispatchers.IO) {
         runCatching {
-            val form = FormBody.Builder()
-                .add("client_id", clientId.trim())
-                .add("scope", "repo read:user user:email")
-                .build()
+            val cleanId = clientId.trim()
+            val formBuilder = FormBody.Builder()
+                .add("client_id", cleanId)
+            if (!cleanId.startsWith("Ov23li")) {
+                formBuilder.add("scope", "repo read:user user:email")
+            }
+            val form = formBuilder.build()
             val req = Request.Builder()
                 .url("https://github.com/login/device/code")
                 .addHeader("Accept", "application/json")
@@ -300,5 +303,25 @@ class GitHubApiClient {
         return runCatching {
             json.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.contentOrNull
         }.getOrNull() ?: body.take(120)
+    }
+
+    companion object {
+        fun buildAuthorizeUrl(
+            clientId: String,
+            state: String,
+            redirectUri: String = "gitnconnect://auth",
+        ): String {
+            val cleanId = clientId.trim()
+            val encode = { value: String -> java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20") }
+            return buildString {
+                append("https://github.com/login/oauth/authorize")
+                append("?client_id=").append(encode(cleanId))
+                append("&redirect_uri=").append(encode(redirectUri))
+                append("&state=").append(encode(state))
+                if (!cleanId.startsWith("Ov23li")) {
+                    append("&scope=").append(encode("repo read:user user:email"))
+                }
+            }
+        }
     }
 }

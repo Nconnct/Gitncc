@@ -1,7 +1,20 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -37,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -138,13 +152,33 @@ fun RepoWorkspaceScreen(
                         ) {
                             Icon(Icons.Rounded.ArrowUpward, contentDescription = "Push")
                         }
+                        val busyRotation = if (state.isBusy) {
+                            val inf = rememberInfiniteTransition(label = "wsSync")
+                            inf.animateFloat(
+                                initialValue = 0f,
+                                targetValue = 360f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(900, easing = LinearEasing),
+                                    repeatMode = RepeatMode.Restart,
+                                ),
+                                label = "wsSyncRot",
+                            ).value
+                        } else {
+                            0f
+                        }
                         FilledTonalButton(
                             onClick = { onSyncNow(repo.id) },
                             modifier = Modifier
                                 .padding(end = 8.dp)
                                 .testTag("workspace_sync_button"),
                         ) {
-                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(
+                                Icons.Rounded.Sync,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer { rotationZ = busyRotation },
+                            )
                             Spacer(Modifier.width(4.dp))
                             Text("Sync")
                         }
@@ -213,45 +247,60 @@ fun RepoWorkspaceScreen(
                         Text("Loading repository...")
                     }
                 } else {
-                    when (selectedTab) {
-                        0 -> WorkspaceChangesTab(
-                            repo = repo,
-                            state = state,
-                            onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
-                            onSyncNow = { onSyncNow(repo.id) },
-                            onStageFile = onStageFile,
-                            onStageAll = onStageAll,
-                            onUnstageFile = onUnstageFile,
-                            onUpdateCommitMessage = onUpdateCommitMessage,
-                            onDraftCommitWithAi = onDraftCommitWithAi,
-                            onCommit = onCommit,
-                            onInspectDiff = onInspectDiff,
-                            onClearDiff = onClearDiff,
-                        )
-                        1 -> WorkspaceFilesTab(
-                            state = state,
-                            onNavigateDirectory = onNavigateDirectory,
-                            onOpenFile = onOpenFile,
-                            onSelectEditorTab = onSelectEditorTab,
-                            onCloseEditorTab = onCloseEditorTab,
-                            onChangeEditorLanguage = onChangeEditorLanguage,
-                            onUpdateOpenFile = onUpdateOpenFile,
-                            onSaveOpenFile = onSaveOpenFile,
-                            onCloseEditor = onCloseEditor,
-                            onCreateFile = onCreateFile,
-                            onCreateFolder = onCreateFolder,
-                            onDeleteEntry = onDeleteEntry,
-                        )
-                        2 -> WorkspaceHistoryAndConfigTab(
-                            repo = repo,
-                            state = state,
-                            onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
-                            onUnlinkFolder = { onUnlinkFolder(repo.id) },
-                            onInspectCommitDiff = onInspectCommitDiff,
-                            onCreateBranch = onCreateBranch,
-                            onCheckoutBranch = onCheckoutBranch,
-                            onUpdateRepoConfig = onUpdateRepoConfig,
-                        )
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        transitionSpec = {
+                            val direction = if (targetState > initialState) 1 else -1
+                            (slideInHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) { direction * it / 5 } +
+                                fadeIn(animationSpec = tween(190)))
+                                .togetherWith(
+                                    slideOutHorizontally(animationSpec = tween(180, easing = FastOutSlowInEasing)) { -direction * it / 6 } +
+                                        fadeOut(animationSpec = tween(150)),
+                                )
+                        },
+                        label = "workspaceTabContent",
+                        modifier = Modifier.weight(1f),
+                    ) { tab ->
+                        when (tab) {
+                            0 -> WorkspaceChangesTab(
+                                repo = repo,
+                                state = state,
+                                onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
+                                onSyncNow = { onSyncNow(repo.id) },
+                                onStageFile = onStageFile,
+                                onStageAll = onStageAll,
+                                onUnstageFile = onUnstageFile,
+                                onUpdateCommitMessage = onUpdateCommitMessage,
+                                onDraftCommitWithAi = onDraftCommitWithAi,
+                                onCommit = onCommit,
+                                onInspectDiff = onInspectDiff,
+                                onClearDiff = onClearDiff,
+                            )
+                            1 -> WorkspaceFilesTab(
+                                state = state,
+                                onNavigateDirectory = onNavigateDirectory,
+                                onOpenFile = onOpenFile,
+                                onSelectEditorTab = onSelectEditorTab,
+                                onCloseEditorTab = onCloseEditorTab,
+                                onChangeEditorLanguage = onChangeEditorLanguage,
+                                onUpdateOpenFile = onUpdateOpenFile,
+                                onSaveOpenFile = onSaveOpenFile,
+                                onCloseEditor = onCloseEditor,
+                                onCreateFile = onCreateFile,
+                                onCreateFolder = onCreateFolder,
+                                onDeleteEntry = onDeleteEntry,
+                            )
+                            2 -> WorkspaceHistoryAndConfigTab(
+                                repo = repo,
+                                state = state,
+                                onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
+                                onUnlinkFolder = { onUnlinkFolder(repo.id) },
+                                onInspectCommitDiff = onInspectCommitDiff,
+                                onCreateBranch = onCreateBranch,
+                                onCheckoutBranch = onCheckoutBranch,
+                                onUpdateRepoConfig = onUpdateRepoConfig,
+                            )
+                        }
                     }
                 }
             }

@@ -3,7 +3,19 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,6 +79,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -174,6 +187,20 @@ fun RepositoriesScreen(
                         )
                     }
                     if (repositories.isNotEmpty()) {
+                        val allSpinAngle = if (isBusy) {
+                            val inf = rememberInfiniteTransition(label = "allSync")
+                            inf.animateFloat(
+                                initialValue = 0f,
+                                targetValue = 360f,
+                                animationSpec = infiniteRepeatable(
+                                    animation = tween(900, easing = LinearEasing),
+                                    repeatMode = RepeatMode.Restart,
+                                ),
+                                label = "allSyncRot",
+                            ).value
+                        } else {
+                            0f
+                        }
                         IconButton(
                             onClick = onSyncAll,
                             modifier = Modifier.testTag("sync_all_button"),
@@ -181,6 +208,7 @@ fun RepositoriesScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Sync,
                                 contentDescription = "Sync all repositories",
+                                modifier = Modifier.graphicsLayer { rotationZ = allSpinAngle },
                             )
                         }
                     }
@@ -265,29 +293,42 @@ fun RepositoriesScreen(
                     )
                 }
 
-                if (repositories.isEmpty()) {
-                    EmptyRepositoriesState(
-                        onStartupWizardClick = onOpenStartupConnect,
-                        onAddClick = { showAddSheet = true },
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    LazyColumn(
-                        contentPadding = PaddingValues(bottom = 96.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        items(filtered, key = { it.id }) { repo ->
-                            RepositoryCard(
-                                repo = repo,
-                                onOpen = { onOpenRepo(repo.id) },
-                                onSync = { onSyncRepo(repo.id) },
-                                onLinkFolder = {
-                                    folderTargetRepoId = repo.id
-                                    cardFolderPicker.launch(null)
-                                },
-                                onDelete = { repoToDelete = repo },
-                            )
+                AnimatedContent(
+                    targetState = repositories.isEmpty(),
+                    transitionSpec = {
+                        fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+                    },
+                    label = "reposEmptyOrList",
+                    modifier = Modifier.weight(1f),
+                ) { isEmpty ->
+                    if (isEmpty) {
+                        EmptyRepositoriesState(
+                            onStartupWizardClick = onOpenStartupConnect,
+                            onAddClick = { showAddSheet = true },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(bottom = 96.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(filtered, key = { it.id }) { repo ->
+                                RepositoryCard(
+                                    repo = repo,
+                                    onOpen = { onOpenRepo(repo.id) },
+                                    onSync = { onSyncRepo(repo.id) },
+                                    onLinkFolder = {
+                                        folderTargetRepoId = repo.id
+                                        cardFolderPicker.launch(null)
+                                    },
+                                    onDelete = { repoToDelete = repo },
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(200),
+                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -424,9 +465,10 @@ private fun RepositoryCard(
     onSync: () -> Unit,
     onLinkFolder: () -> Unit,
     onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onOpen)

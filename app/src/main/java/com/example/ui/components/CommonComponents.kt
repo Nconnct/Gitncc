@@ -1,5 +1,15 @@
 package com.example.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -26,10 +36,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.SyncStatus
@@ -77,9 +89,36 @@ fun SyncStatusBadge(
         )
     }
 
+    val animatedBg by animateColorAsState(
+        targetValue = bg,
+        animationSpec = tween(220),
+        label = "syncBadgeBg",
+    )
+    val animatedFg by animateColorAsState(
+        targetValue = fg,
+        animationSpec = tween(220),
+        label = "syncBadgeFg",
+    )
+    val syncRotation = if (status == SyncStatus.SYNCING) {
+        val transition = rememberInfiniteTransition(label = "syncSpin")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "syncSpinAngle",
+        ).value
+    } else {
+        0f
+    }
+
     Surface(
-        modifier = modifier,
-        color = bg,
+        modifier = modifier.animateContentSize(
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        ),
+        color = animatedBg,
         shape = RoundedCornerShape(999.dp),
     ) {
         Row(
@@ -90,13 +129,15 @@ fun SyncStatusBadge(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = fg,
-                modifier = Modifier.size(14.dp),
+                tint = animatedFg,
+                modifier = Modifier
+                    .size(14.dp)
+                    .graphicsLayer { rotationZ = syncRotation },
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = fg,
+                color = animatedFg,
                 maxLines = 1,
             )
         }

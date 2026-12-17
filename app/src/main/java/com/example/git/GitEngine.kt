@@ -584,7 +584,9 @@ class GitEngine {
         token: String,
     ): UsernamePasswordCredentialsProvider? {
         if (token.isBlank() && username.isBlank()) return null
-        val user = username.ifBlank { "git" }
+        val user = username.ifBlank {
+            if (token.startsWith("ghu_") || token.startsWith("gho_")) "x-access-token" else "git"
+        }
         return UsernamePasswordCredentialsProvider(user, token)
     }
 }

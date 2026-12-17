@@ -19,6 +19,7 @@ import com.example.git.GitBranchInfo
 import com.example.git.GitCommitInfo
 import com.example.git.GitStatusSummary
 import com.example.git.RepoFileEntry
+import com.example.github.GitHubApiClient
 import com.example.github.GitHubDeviceCode
 import com.example.github.GitHubRepo
 import kotlinx.coroutines.Job
@@ -131,6 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var aiStreamJob: Job? = null
     private var deviceFlowJob: Job? = null
+    private var pendingOAuthState: String? = null
 
     init {
         viewModelScope.launch {
@@ -146,9 +148,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { _snackbarEvents.emit(msg) }
     }
 
+    fun buildGitHubAuthorizeUrl(clientId: String): String {
+        val state = java.util.UUID.randomUUID().toString()
+        pendingOAuthState = state
+        return GitHubApiClient.buildAuthorizeUrl(clientId = clientId, state = state)
+    }
+
     fun handleOAuthDeepLink(uri: Uri) {
         val code = uri.getQueryParameter("code")
         val error = uri.getQueryParameter("error")
+        val returnedState = uri.getQueryParameter("state")
+        val expectedState = pendingOAuthState
+        if (expectedState != null && !returnedState.isNullOrBlank() && returnedState != expectedState) {
+            emitMessage("GitHub OAuth state mismatch. Please try again.")
+            return
+        }
+        pendingOAuthState = null
         if (!error.isNullOrBlank()) {
             val desc = uri.getQueryParameter("error_description") ?: error
             _githubState.update { it.copy(isLoading = false, error = desc) }

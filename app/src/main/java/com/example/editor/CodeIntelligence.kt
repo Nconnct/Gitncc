@@ -54,9 +54,24 @@ class CodeSyntaxVisualTransformation(
     private val language: LanguageSpec,
     private val darkTheme: Boolean,
 ) : VisualTransformation {
+    private var lastInput: String? = null
+    private var lastOutput: TransformedText? = null
+
     override fun filter(text: AnnotatedString): TransformedText {
-        val highlighted = CodeHighlightEngine.highlight(text.text, language, darkTheme)
-        return TransformedText(highlighted, OffsetMapping.Identity)
+        val raw = text.text
+        val cached = lastOutput
+        if (raw == lastInput && cached != null) {
+            return cached
+        }
+        val highlighted = if (raw.length <= 120_000) {
+            CodeHighlightEngine.highlight(raw, language, darkTheme)
+        } else {
+            AnnotatedString(raw)
+        }
+        return TransformedText(highlighted, OffsetMapping.Identity).also {
+            lastInput = raw
+            lastOutput = it
+        }
     }
 }
 

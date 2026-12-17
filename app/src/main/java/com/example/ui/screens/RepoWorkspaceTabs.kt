@@ -3,6 +3,15 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -317,6 +326,10 @@ fun WorkspaceChangesTab(
                         change = item,
                         onToggleStage = { onUnstageFile(item.path) },
                         onInspect = { onInspectDiff(item.path) },
+                        modifier = Modifier.animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        ),
                     )
                 }
             }
@@ -346,6 +359,10 @@ fun WorkspaceChangesTab(
                         change = item,
                         onToggleStage = { onStageFile(item.path) },
                         onInspect = { onInspectDiff(item.path) },
+                        modifier = Modifier.animateItem(
+                            fadeInSpec = tween(180),
+                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        ),
                     )
                 }
             }
@@ -358,6 +375,7 @@ private fun ChangeRow(
     change: GitFileChange,
     onToggleStage: () -> Unit,
     onInspect: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val badgeColor = when (change.kind) {
         FileChangeKind.ADDED, FileChangeKind.UNTRACKED -> MaterialTheme.colorScheme.primary
@@ -368,7 +386,7 @@ private fun ChangeRow(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onInspect),
@@ -428,27 +446,34 @@ fun WorkspaceFilesTab(
     var newEntryName by remember { mutableStateOf("") }
     var newFileTemplateCode by remember { mutableStateOf("") }
 
-    val openPath = state.openFilePath
-    if (openPath != null) {
-        val activeTab = state.openTabs.firstOrNull { it.path == openPath }
-        VsCodeEditorWorkbench(
-            activePath = openPath,
-            activeContent = state.openFileContent,
-            isDirty = state.isFileDirty,
-            openTabs = state.openTabs,
-            repoDependencies = state.repoDependencies,
-            languageOverrideId = activeTab?.languageOverrideId,
-            onSelectTab = onSelectEditorTab,
-            onCloseTab = onCloseEditorTab,
-            onUpdateContent = onUpdateOpenFile,
-            onSave = onSaveOpenFile,
-            onCloseWorkspaceEditor = onCloseEditor,
-            onChangeLanguage = onChangeEditorLanguage,
-        )
-        return
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
+    AnimatedContent(
+        targetState = state.openFilePath != null,
+        transitionSpec = {
+            (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+                scaleIn(initialScale = 0.97f, animationSpec = tween(200, easing = FastOutSlowInEasing)))
+                .togetherWith(fadeOut(tween(150)))
+        },
+        label = "filesOrEditor",
+    ) { isEditorOpen ->
+        val openPath = state.openFilePath
+        if (isEditorOpen && openPath != null) {
+            val activeTab = state.openTabs.firstOrNull { it.path == openPath }
+            VsCodeEditorWorkbench(
+                activePath = openPath,
+                activeContent = state.openFileContent,
+                isDirty = state.isFileDirty,
+                openTabs = state.openTabs,
+                repoDependencies = state.repoDependencies,
+                languageOverrideId = activeTab?.languageOverrideId,
+                onSelectTab = onSelectEditorTab,
+                onCloseTab = onCloseEditorTab,
+                onUpdateContent = onUpdateOpenFile,
+                onSave = onSaveOpenFile,
+                onCloseWorkspaceEditor = onCloseEditor,
+                onChangeLanguage = onChangeEditorLanguage,
+            )
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -513,6 +538,10 @@ fun WorkspaceFilesTab(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateItem(
+                            fadeInSpec = tween(170),
+                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        )
                         .clip(RoundedCornerShape(12.dp))
                         .clickable {
                             if (entry.isDirectory) onNavigateDirectory(entry.relativePath)
@@ -565,6 +594,8 @@ fun WorkspaceFilesTab(
                     }
                 }
             }
+        }
+        }
         }
     }
 

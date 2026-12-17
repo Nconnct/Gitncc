@@ -6,7 +6,14 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -106,7 +113,7 @@ fun GitHubScreen(
     ) -> Unit,
     onOpenConnectedRepo: (String) -> Unit,
     hasClientSecret: Boolean = false,
-    onSaveOAuthSecret: (String, String) -> Unit = { _, _ -> },
+    buildAuthorizeUrl: (String) -> String = { "" },
     modifier: Modifier = Modifier,
 ) {
     val isSignedIn = settings.githubLogin.isNotBlank()
@@ -187,75 +194,88 @@ fun GitHubScreen(
                     )
                 }
 
-                if (!isSignedIn) {
-                    GitHubSignInCard(
-                        savedClientId = settings.githubOAuthClientId,
-                        githubState = githubState,
-                        onSignInToken = onSignInToken,
-                        onStartDeviceFlow = onStartDeviceFlow,
-                        onCancelDeviceFlow = onCancelDeviceFlow,
-                        hasClientSecret = hasClientSecret,
-                        onSaveOAuthSecret = onSaveOAuthSecret,
-                        modifier = Modifier
-                            .weight(1f)
-                            .verticalScroll(rememberScrollState()),
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search all your GitHub repositories...") },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 10.dp),
-                    )
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(bottom = 10.dp),
-                    ) {
-                        listOf("ALL" to "All (${githubState.repos.size})", "PRIVATE" to "Private", "CONNECTED" to "Connected").forEach { (key, label) ->
-                            FilterChip(
-                                selected = filterMode == key,
-                                onClick = { filterMode = key },
-                                label = { Text(label) },
-                            )
-                        }
-                    }
-
-                    githubState.error?.let { err ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            shape = RoundedCornerShape(12.dp),
+                AnimatedContent(
+                    targetState = isSignedIn,
+                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(170)) },
+                    label = "githubAuthOrRepos",
+                    modifier = Modifier.weight(1f),
+                ) { signedIn ->
+                    if (!signedIn) {
+                        GitHubSignInCard(
+                            savedClientId = settings.githubOAuthClientId,
+                            githubState = githubState,
+                            onSignInToken = onSignInToken,
+                            onStartDeviceFlow = onStartDeviceFlow,
+                            onCancelDeviceFlow = onCancelDeviceFlow,
+                            hasClientSecret = hasClientSecret,
+                            buildAuthorizeUrl = buildAuthorizeUrl,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp),
-                        ) {
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.padding(12.dp),
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                        )
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("Search all your GitHub repositories...") },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 10.dp),
                             )
-                        }
-                    }
 
-                    LazyColumn(
-                        contentPadding = PaddingValues(bottom = 32.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        items(filteredRepos, key = { it.id }) { ghRepo ->
-                            val localRepo = connectedByUrl[ghRepo.cloneUrl.removeSuffix(".git").lowercase()]
-                            GitHubRepoCard(
-                                repo = ghRepo,
-                                localRepo = localRepo,
-                                onCloneAndLink = { repoToClone = ghRepo },
-                                onOpenLocal = { localRepo?.let { onOpenConnectedRepo(it.id) } },
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(bottom = 10.dp),
+                            ) {
+                                listOf("ALL" to "All (${githubState.repos.size})", "PRIVATE" to "Private", "CONNECTED" to "Connected").forEach { (key, label) ->
+                                    FilterChip(
+                                        selected = filterMode == key,
+                                        onClick = { filterMode = key },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+
+                            githubState.error?.let { err ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 10.dp),
+                                ) {
+                                    Text(
+                                        text = err,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                            }
+
+                            LazyColumn(
+                                contentPadding = PaddingValues(bottom = 32.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                items(filteredRepos, key = { it.id }) { ghRepo ->
+                                    val localRepo = connectedByUrl[ghRepo.cloneUrl.removeSuffix(".git").lowercase()]
+                                    GitHubRepoCard(
+                                        repo = ghRepo,
+                                        localRepo = localRepo,
+                                        onCloneAndLink = { repoToClone = ghRepo },
+                                        onOpenLocal = { localRepo?.let { onOpenConnectedRepo(it.id) } },
+                                        modifier = Modifier.animateItem(
+                                            fadeInSpec = tween(200),
+                                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -311,7 +331,7 @@ fun GitHubSignInCard(
     onCancelDeviceFlow: () -> Unit,
     modifier: Modifier = Modifier,
     hasClientSecret: Boolean = false,
-    onSaveOAuthSecret: (clientId: String, clientSecret: String) -> Unit = { _, _ -> },
+    buildAuthorizeUrl: (String) -> String = { "" },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -319,8 +339,7 @@ fun GitHubSignInCard(
     var clientIdInput by remember(savedClientId) {
         mutableStateOf(savedClientId.ifBlank { "Ov23li8xnwUGGsyZKu4L" })
     }
-    var clientSecretInput by remember { mutableStateOf("") }
-    var showAdvancedOptions by remember { mutableStateOf(false) }
+    var showFallbackOptions by remember { mutableStateOf(false) }
 
     // Automatically copy code and open GitHub Verify Session Custom Tab when Device Flow code arrives
     LaunchedEffect(githubState.activeDeviceCode?.deviceCode) {
@@ -344,7 +363,11 @@ fun GitHubSignInCard(
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Continue with GitHub", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "One-tap OAuth verification for GitNconnect (${clientIdInput.take(10)}...). Sign in to manage all your public & private repositories and auto-sync folders.",
+                    if (hasClientSecret) {
+                        "One-tap browser sign-in for GitNconnect (${clientIdInput.take(10)}...). Tap Continue in GitHub to connect instantly."
+                    } else {
+                        "Verify in Chrome Custom Tab with one-tap auto-copy: GitNconnect copies your 8-character code and opens GitHub—just paste and tap Continue."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -357,7 +380,7 @@ fun GitHubSignInCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Code copied! Paste into GitHub & tap Continue:", style = MaterialTheme.typography.labelMedium)
+                            Text("Code copied to clipboard! Paste in GitHub & tap Continue:", style = MaterialTheme.typography.labelMedium)
                             Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
@@ -365,26 +388,22 @@ fun GitHubSignInCard(
                                         clipboard.setText(AnnotatedString(activeCode.userCode))
                                         launchCustomTab(context, activeCode.verificationUri)
                                     },
-                                ) { Text("Verify Session") }
-                                TextButton(onClick = onCancelDeviceFlow) { Text("Cancel") }
+                                    modifier = Modifier.height(48.dp),
+                                ) { Text("Copy & Open GitHub") }
+                                TextButton(
+                                    onClick = onCancelDeviceFlow,
+                                    modifier = Modifier.height(48.dp),
+                                ) { Text("Cancel") }
                             }
                         }
                     }
-                } else {
+                } else if (hasClientSecret) {
                     Button(
                         onClick = {
                             val effectiveId = clientIdInput.trim().ifBlank { "Ov23li8xnwUGGsyZKu4L" }
-                            if (clientSecretInput.isNotBlank()) {
-                                onSaveOAuthSecret(effectiveId, clientSecretInput)
-                            }
-                            if (hasClientSecret || clientSecretInput.isNotBlank()) {
-                                val authUrl = "https://github.com/login/oauth/authorize" +
-                                    "?client_id=${Uri.encode(effectiveId)}" +
-                                    "&redirect_uri=${Uri.encode("gitnconnect://auth")}" +
-                                    "&scope=${Uri.encode("repo read:user user:email")}"
+                            val authUrl = buildAuthorizeUrl(effectiveId)
+                            if (authUrl.isNotBlank()) {
                                 launchCustomTab(context, authUrl)
-                            } else {
-                                onStartDeviceFlow(effectiveId)
                             }
                         },
                         enabled = !githubState.isLoading,
@@ -395,53 +414,55 @@ fun GitHubSignInCard(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("1-Click GitHub OAuth Login")
+                        Text("1-Tap GitHub OAuth Login")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            val effectiveId = clientIdInput.trim().ifBlank { "Ov23li8xnwUGGsyZKu4L" }
+                            onStartDeviceFlow(effectiveId)
+                        },
+                        enabled = !githubState.isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("github_oneclick_oauth_button"),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sign in with GitHub (Auto-Copy Code)")
                     }
                 }
 
                 TextButton(
-                    onClick = { showAdvancedOptions = !showAdvancedOptions },
+                    onClick = { showFallbackOptions = !showFallbackOptions },
                     modifier = Modifier.align(Alignment.End),
                 ) {
-                    Text(if (showAdvancedOptions) "Hide OAuth & Token Options" else "Direct Callback Secret / Token Sign-In")
+                    Text(if (showFallbackOptions) "Hide Token & Client ID Options" else "Or use Personal Access Token")
                 }
 
-                AnimatedVisibility(visible = showAdvancedOptions) {
+                AnimatedVisibility(visible = showFallbackOptions) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = clientIdInput,
                             onValueChange = { clientIdInput = it },
-                            label = { Text("GitHub App Client ID") },
+                            label = { Text("GitHub App / OAuth Client ID") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        OutlinedTextField(
-                            value = clientSecretInput,
-                            onValueChange = { clientSecretInput = it },
-                            label = {
-                                Text(
-                                    if (hasClientSecret) "Client Secret saved (optional update)"
-                                    else "Optional Client Secret (enables zero-code redirect)",
-                                )
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (clientSecretInput.isNotBlank()) {
-                            FilledTonalButton(
+
+                        if (hasClientSecret && activeCode == null) {
+                            OutlinedButton(
                                 onClick = {
                                     val effectiveId = clientIdInput.trim().ifBlank { "Ov23li8xnwUGGsyZKu4L" }
-                                    onSaveOAuthSecret(effectiveId, clientSecretInput)
-                                    val authUrl = "https://github.com/login/oauth/authorize" +
-                                        "?client_id=${Uri.encode(effectiveId)}" +
-                                        "&redirect_uri=${Uri.encode("gitnconnect://auth")}" +
-                                        "&scope=${Uri.encode("repo read:user user:email")}"
-                                    launchCustomTab(context, authUrl)
+                                    onStartDeviceFlow(effectiveId)
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !githubState.isLoading,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
                             ) {
-                                Text("Save Secret & Verify Session (Zero-Code)")
+                                Text("Device Code Sign-In")
                             }
                         }
 
@@ -511,11 +532,12 @@ private fun GitHubRepoCard(
     localRepo: RepositoryEntity?,
     onCloneAndLink: () -> Unit,
     onOpenLocal: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         shape = RoundedCornerShape(18.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(

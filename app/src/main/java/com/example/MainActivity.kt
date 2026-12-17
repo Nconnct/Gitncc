@@ -1,15 +1,33 @@
 package com.example
 
 import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.ReportDrawn
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Cloud
@@ -22,11 +40,14 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -73,6 +95,27 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.LIGHT -> false
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
             }
+
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isNavigationBarContrastEnforced = false
+                }
+                onDispose {}
+            }
+
+            ReportDrawn()
 
             GitNconnectTheme(darkTheme = darkTheme) {
                 GitNconnectAppShell(viewModel = viewModel)
@@ -116,105 +159,173 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
     }
 
     val showBottomBar = destination?.hasRoute<RepoWorkspaceRoute>() != true
+    val isRepos = destination?.hasRoute<RepositoriesRoute>() == true
+    val isGitHub = destination?.hasRoute<GitHubRoute>() == true
+    val isAi = destination?.hasRoute<AiStudioRoute>() == true
+    val isSettings = destination?.hasRoute<SettingsRoute>() == true
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        bottomBar = {
-            if (showBottomBar) {
-                NavigationBar {
-                    val isRepos = destination?.hasRoute<RepositoriesRoute>() == true
-                    val isGitHub = destination?.hasRoute<GitHubRoute>() == true
-                    val isAi = destination?.hasRoute<AiStudioRoute>() == true
-                    val isSettings = destination?.hasRoute<SettingsRoute>() == true
+    fun navigateTopLevel(route: Any) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
 
-                    NavigationBarItem(
-                        selected = isRepos,
-                        onClick = {
-                            navController.navigate(RepositoriesRoute) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = if (isRepos) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
-                                contentDescription = stringResource(R.string.nav_repositories),
-                            )
-                        },
-                        label = { Text(stringResource(R.string.nav_repositories)) },
-                        modifier = Modifier.testTag("nav_repositories"),
-                    )
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
 
-                    NavigationBarItem(
-                        selected = isGitHub,
-                        onClick = {
-                            navController.navigate(GitHubRoute) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = if (isGitHub) Icons.Rounded.Cloud else Icons.Outlined.Cloud,
-                                contentDescription = stringResource(R.string.nav_github),
-                            )
-                        },
-                        label = { Text(stringResource(R.string.nav_github)) },
-                        modifier = Modifier.testTag("nav_github"),
-                    )
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                AnimatedVisibility(
+                    visible = showBottomBar && !useRail,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(140)),
+                ) {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = isRepos,
+                            onClick = { navigateTopLevel(RepositoriesRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isRepos) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
+                                    contentDescription = stringResource(R.string.nav_repositories),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_repositories)) },
+                            modifier = Modifier.testTag("nav_repositories"),
+                        )
 
-                    NavigationBarItem(
-                        selected = isAi,
-                        onClick = {
-                            navController.navigate(AiStudioRoute) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = if (isAi) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome,
-                                contentDescription = stringResource(R.string.nav_ai_studio),
-                            )
-                        },
-                        label = { Text(stringResource(R.string.nav_ai_studio)) },
-                        modifier = Modifier.testTag("nav_ai_studio"),
-                    )
+                        NavigationBarItem(
+                            selected = isGitHub,
+                            onClick = { navigateTopLevel(GitHubRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isGitHub) Icons.Rounded.Cloud else Icons.Outlined.Cloud,
+                                    contentDescription = stringResource(R.string.nav_github),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_github)) },
+                            modifier = Modifier.testTag("nav_github"),
+                        )
 
-                    NavigationBarItem(
-                        selected = isSettings,
-                        onClick = {
-                            navController.navigate(SettingsRoute) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = if (isSettings) Icons.Rounded.Settings else Icons.Outlined.Settings,
-                                contentDescription = stringResource(R.string.nav_settings),
-                            )
-                        },
-                        label = { Text(stringResource(R.string.nav_settings)) },
-                        modifier = Modifier.testTag("nav_settings"),
-                    )
+                        NavigationBarItem(
+                            selected = isAi,
+                            onClick = { navigateTopLevel(AiStudioRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isAi) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome,
+                                    contentDescription = stringResource(R.string.nav_ai_studio),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_ai_studio)) },
+                            modifier = Modifier.testTag("nav_ai_studio"),
+                        )
+
+                        NavigationBarItem(
+                            selected = isSettings,
+                            onClick = { navigateTopLevel(SettingsRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isSettings) Icons.Rounded.Settings else Icons.Outlined.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("nav_settings"),
+                        )
+                    }
                 }
-            }
-        },
-    ) { innerPadding ->
-        NavHost(
-            navController = navController,
-            startDestination = RepositoriesRoute,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
+            },
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                AnimatedVisibility(visible = showBottomBar && useRail) {
+                    NavigationRail(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .safeDrawingPadding(),
+                    ) {
+                        Spacer(Modifier.weight(1f))
+                        NavigationRailItem(
+                            selected = isRepos,
+                            onClick = { navigateTopLevel(RepositoriesRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isRepos) Icons.Rounded.FolderCopy else Icons.Outlined.FolderCopy,
+                                    contentDescription = stringResource(R.string.nav_repositories),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_repositories)) },
+                            modifier = Modifier.testTag("nav_repositories"),
+                        )
+                        NavigationRailItem(
+                            selected = isGitHub,
+                            onClick = { navigateTopLevel(GitHubRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isGitHub) Icons.Rounded.Cloud else Icons.Outlined.Cloud,
+                                    contentDescription = stringResource(R.string.nav_github),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_github)) },
+                            modifier = Modifier.testTag("nav_github"),
+                        )
+                        NavigationRailItem(
+                            selected = isAi,
+                            onClick = { navigateTopLevel(AiStudioRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isAi) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome,
+                                    contentDescription = stringResource(R.string.nav_ai_studio),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_ai_studio)) },
+                            modifier = Modifier.testTag("nav_ai_studio"),
+                        )
+                        NavigationRailItem(
+                            selected = isSettings,
+                            onClick = { navigateTopLevel(SettingsRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isSettings) Icons.Rounded.Settings else Icons.Outlined.Settings,
+                                    contentDescription = stringResource(R.string.nav_settings),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_settings)) },
+                            modifier = Modifier.testTag("nav_settings"),
+                        )
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+
+                NavHost(
+                    navController = navController,
+                    startDestination = RepositoriesRoute,
+                    enterTransition = {
+                        fadeIn(animationSpec = tween(190, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.985f, animationSpec = tween(190, easing = FastOutSlowInEasing))
+                    },
+                    exitTransition = {
+                        fadeOut(animationSpec = tween(140))
+                    },
+                    popEnterTransition = {
+                        fadeIn(animationSpec = tween(190, easing = FastOutSlowInEasing))
+                    },
+                    popExitTransition = {
+                        fadeOut(animationSpec = tween(150))
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .then(if (useRail) Modifier.navigationBarsPadding() else Modifier),
+                ) {
             composable<RepositoriesRoute> {
                 RepositoriesScreen(
                     repositories = repositories,
@@ -309,11 +420,26 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                         navController.navigate(RepoWorkspaceRoute(repoId))
                     },
                     hasClientSecret = viewModel.hasGitHubClientSecret(),
-                    onSaveOAuthSecret = viewModel::saveGitHubOAuthConfig,
+                    buildAuthorizeUrl = viewModel::buildGitHubAuthorizeUrl,
                 )
             }
 
-            composable<RepoWorkspaceRoute> { entry ->
+            composable<RepoWorkspaceRoute>(
+                enterTransition = {
+                    slideInHorizontally(animationSpec = tween(240, easing = FastOutSlowInEasing)) { it / 4 } +
+                        fadeIn(animationSpec = tween(210))
+                },
+                exitTransition = {
+                    fadeOut(animationSpec = tween(160))
+                },
+                popEnterTransition = {
+                    fadeIn(animationSpec = tween(190))
+                },
+                popExitTransition = {
+                    slideOutHorizontally(animationSpec = tween(220, easing = FastOutSlowInEasing)) { it / 4 } +
+                        fadeOut(animationSpec = tween(180))
+                },
+            ) { entry ->
                 val route: RepoWorkspaceRoute = entry.toRoute()
                 RepoWorkspaceScreen(
                     repoId = route.repoId,
@@ -390,7 +516,9 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onNotifyCopied = viewModel::emitMessage,
                 )
             }
+            }
         }
+    }
     }
 
     if (showStartupWizard) {
@@ -444,7 +572,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                 viewModel.dismissStartupWizard()
             },
             hasClientSecret = viewModel.hasGitHubClientSecret(),
-            onSaveOAuthSecret = viewModel::saveGitHubOAuthConfig,
+            buildAuthorizeUrl = viewModel::buildGitHubAuthorizeUrl,
         )
     }
 }
