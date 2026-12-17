@@ -15,6 +15,8 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.AuthType
 import com.example.data.local.ConfigBackupManager
+import com.example.editor.CodeFormatter
+import com.example.editor.ProjectDependency
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.RepositoryEntity
 import com.example.data.local.SecretVault
@@ -741,6 +743,11 @@ class GitNconnectRepository(private val context: Context) {
             runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
         }
     }
+
+    suspend fun scanRepoDependencies(repo: RepositoryEntity): List<ProjectDependency> =
+        withContext(Dispatchers.IO) {
+            CodeFormatter.scanRepoDependencies(File(repo.localPath))
+        }
 
     // --- Backup & Restore (Unlimited Repositories, zero culling) ---
 

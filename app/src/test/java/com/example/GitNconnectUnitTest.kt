@@ -6,6 +6,11 @@ import com.example.data.local.AiProviderEntity
 import com.example.data.local.AiProviderType
 import com.example.data.local.ConfigBackupManager
 import com.example.data.local.RepositoryEntity
+import com.example.editor.CodeAnalyzer
+import com.example.editor.CodeFormatter
+import com.example.editor.DiagnosticSeverity
+import com.example.editor.LanguageRegistry
+import com.example.editor.SandboxRunner
 import com.example.git.GitEngine
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -132,6 +137,55 @@ class GitNconnectUnitTest {
         val invalidFile = tempFolder.newFile("not_a_model.bin")
         invalidFile.writeText("plain text payload not gguf")
         assertFalse(GgufParser.inspectFile(invalidFile).isValidGguf)
+    }
+
+    @Test
+    fun languageRegistry_detectsFullStackAndSystemsLanguages() {
+        assertEquals("c", LanguageRegistry.detectLanguage("src/kernel.c").id)
+        assertEquals("cpp", LanguageRegistry.detectLanguage("engine/solver.hpp").id)
+        assertEquals("python", LanguageRegistry.detectLanguage("api/main.py").id)
+        assertEquals("sql", LanguageRegistry.detectLanguage("db/migrations/001.sql").id)
+        assertEquals("typescript", LanguageRegistry.detectLanguage("web/App.tsx").id)
+        assertEquals("docker", LanguageRegistry.detectLanguage("Dockerfile").id)
+        assertEquals(
+            "python",
+            LanguageRegistry.detectLanguage("run_task", "#!/usr/bin/env python3\nprint('ok')").id,
+        )
+    }
+
+    @Test
+    fun codeIntelligence_analyzesSymbolsDiagnosticsFormattingAndDeps() {
+        val pyLang = LanguageRegistry.findById("python")
+        val pyCode = "class Worker:\n    def run(self)\n        print('hi')\n"
+        val pySymbols = CodeAnalyzer.extractSymbols(pyCode, pyLang)
+        assertEquals(listOf("Worker", "run"), pySymbols.map { it.name })
+        val pyProblems = CodeAnalyzer.analyzeDiagnostics(pyCode, pyLang)
+        assertTrue(pyProblems.any { it.severity == DiagnosticSeverity.ERROR && it.lineNumber == 2 })
+
+        val cppLang = LanguageRegistry.findById("cpp")
+        val rawCpp = "int main() {\nstd::vector<int> v;\nreturn 0;\n}"
+        val formattedCpp = CodeFormatter.formatCode(rawCpp, cppLang)
+        assertTrue(formattedCpp.contains("    std::vector<int> v;"))
+
+        val (commented, _) = CodeFormatter.toggleLineComment("int x = 1;", 2, cppLang)
+        assertEquals("// int x = 1;", commented)
+
+        val completions = CodeAnalyzer.suggestCompletions("std::vec", 8, cppLang)
+        assertTrue(completions.any { it.label == "vector" })
+
+        val sqlParts = SandboxRunner.splitSqlStatements(
+            "-- comment ; ignored\nCREATE TABLE t(a TEXT);\nINSERT INTO t VALUES ('a;b');\nSELECT * FROM t;",
+        )
+        assertEquals(3, sqlParts.size)
+
+        val projectDir = tempFolder.newFolder("fullstack-proj")
+        File(projectDir, "requirements.txt").writeText("fastapi>=0.115.0\npandas==2.2.0\n")
+        File(projectDir, "CMakeLists.txt").writeText("find_package(OpenSSL REQUIRED)\n")
+        File(projectDir, "package.json").writeText("{\"dependencies\":{\"react\":\"^19.0.0\"}}")
+        val deps = CodeFormatter.scanRepoDependencies(projectDir)
+        assertTrue(deps.any { it.name == "fastapi" })
+        assertTrue(deps.any { it.name == "OpenSSL" })
+        assertTrue(deps.any { it.name == "react" })
     }
 
     private fun buildTestGgufHeader(

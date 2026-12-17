@@ -62,13 +62,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material3.FilterChip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.RepositoryEntity
+import com.example.editor.LanguageRegistry
 import com.example.git.FileChangeKind
 import com.example.git.GitFileChange
 import com.example.ui.RepoWorkspaceUiState
 import com.example.ui.components.UnifiedDiffViewer
+import com.example.ui.components.VsCodeEditorWorkbench
 import com.example.ui.components.formatRelativeTimestamp
 import com.example.ui.theme.MonoTextStyle
 
@@ -409,58 +413,38 @@ fun WorkspaceFilesTab(
     state: RepoWorkspaceUiState,
     onNavigateDirectory: (String) -> Unit,
     onOpenFile: (String) -> Unit,
+    onSelectEditorTab: (String) -> Unit,
+    onCloseEditorTab: (String) -> Unit,
+    onChangeEditorLanguage: (String) -> Unit,
     onUpdateOpenFile: (String) -> Unit,
     onSaveOpenFile: () -> Unit,
     onCloseEditor: () -> Unit,
-    onCreateFile: (String) -> Unit,
+    onCreateFile: (String, String) -> Unit,
     onCreateFolder: (String) -> Unit,
     onDeleteEntry: (String) -> Unit,
 ) {
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newEntryName by remember { mutableStateOf("") }
+    var newFileTemplateCode by remember { mutableStateOf("") }
 
-    if (state.openFilePath != null) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onCloseEditor) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Close editor")
-                }
-                Text(
-                    text = state.openFilePath + if (state.isFileDirty) " *" else "",
-                    style = MonoTextStyle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Button(
-                    onClick = onSaveOpenFile,
-                    enabled = state.isFileDirty,
-                    modifier = Modifier.testTag("save_file_button"),
-                ) {
-                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Save")
-                }
-            }
-            OutlinedTextField(
-                value = state.openFileContent,
-                onValueChange = onUpdateOpenFile,
-                textStyle = MonoTextStyle,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .testTag("code_editor_input"),
-            )
-        }
+    val openPath = state.openFilePath
+    if (openPath != null) {
+        val activeTab = state.openTabs.firstOrNull { it.path == openPath }
+        VsCodeEditorWorkbench(
+            activePath = openPath,
+            activeContent = state.openFileContent,
+            isDirty = state.isFileDirty,
+            openTabs = state.openTabs,
+            repoDependencies = state.repoDependencies,
+            languageOverrideId = activeTab?.languageOverrideId,
+            onSelectTab = onSelectEditorTab,
+            onCloseTab = onCloseEditorTab,
+            onUpdateContent = onUpdateOpenFile,
+            onSave = onSaveOpenFile,
+            onCloseWorkspaceEditor = onCloseEditor,
+            onChangeLanguage = onChangeEditorLanguage,
+        )
         return
     }
 
@@ -498,6 +482,7 @@ fun WorkspaceFilesTab(
                 IconButton(
                     onClick = {
                         newEntryName = ""
+                        newFileTemplateCode = ""
                         showNewFileDialog = true
                     },
                     modifier = Modifier.testTag("new_file_button"),
@@ -522,6 +507,7 @@ fun WorkspaceFilesTab(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(state.files, key = { it.relativePath }) { entry ->
+                val detected = if (!entry.isDirectory) LanguageRegistry.detectLanguage(entry.relativePath) else null
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     shape = RoundedCornerShape(12.dp),
@@ -547,11 +533,25 @@ fun WorkspaceFilesTab(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(entry.name, style = MaterialTheme.typography.titleSmall)
-                            if (!entry.isDirectory) {
+                            if (!entry.isDirectory && detected != null) {
                                 Text(
-                                    "${entry.sizeBytes} bytes",
+                                    "${detected.displayName} • ${entry.sizeBytes} bytes",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (detected != null && detected.id != "plaintext") {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.padding(end = 6.dp),
+                            ) {
+                                Text(
+                                    text = detected.shortBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
                         }
@@ -570,28 +570,65 @@ fun WorkspaceFilesTab(
 
     if (showNewFileDialog || showNewFolderDialog) {
         val isFile = showNewFileDialog
+        val templates = remember {
+            listOf(
+                Triple("C", "main.c", LanguageRegistry.findById("c").snippets.first().code),
+                Triple("C++", "main.cpp", LanguageRegistry.findById("cpp").snippets.first().code),
+                Triple("Python", "app.py", LanguageRegistry.findById("python").snippets.first().code),
+                Triple("SQL", "schema.sql", LanguageRegistry.findById("sql").snippets.first().code),
+                Triple("React TS", "App.tsx", LanguageRegistry.findById("typescript").snippets.first().code),
+                Triple("HTML5", "index.html", LanguageRegistry.findById("html").snippets.first().code),
+                Triple("Node JS", "server.js", LanguageRegistry.findById("javascript").snippets.first().code),
+                Triple("Kotlin", "Main.kt", LanguageRegistry.findById("kotlin").snippets.first().code),
+            )
+        }
         AlertDialog(
             onDismissRequest = {
                 showNewFileDialog = false
                 showNewFolderDialog = false
             },
-            title = { Text(if (isFile) "New File" else "New Folder") },
+            title = { Text(if (isFile) "New File / Starter Template" else "New Folder") },
             text = {
-                OutlinedTextField(
-                    value = newEntryName,
-                    onValueChange = { newEntryName = it },
-                    label = { Text(if (isFile) "Filename (e.g. notes.md)" else "Folder name") },
-                    singleLine = true,
-                    modifier = Modifier.testTag("new_entry_name_input"),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newEntryName,
+                        onValueChange = { newEntryName = it },
+                        label = { Text(if (isFile) "Filename (e.g. main.cpp, query.sql)" else "Folder name") },
+                        singleLine = true,
+                        modifier = Modifier.testTag("new_entry_name_input"),
+                    )
+                    if (isFile) {
+                        Text(
+                            "Full-Stack Quick Starters:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            templates.forEach { (label, defaultName, code) ->
+                                FilterChip(
+                                    selected = newEntryName == defaultName && newFileTemplateCode.isNotEmpty(),
+                                    onClick = {
+                                        newEntryName = defaultName
+                                        newFileTemplateCode = code
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        if (isFile) onCreateFile(newEntryName) else onCreateFolder(newEntryName)
+                        if (isFile) onCreateFile(newEntryName, newFileTemplateCode) else onCreateFolder(newEntryName)
                         showNewFileDialog = false
                         showNewFolderDialog = false
                     },
+                    enabled = newEntryName.isNotBlank(),
                 ) { Text("Create") }
             },
             dismissButton = {

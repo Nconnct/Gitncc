@@ -14,6 +14,7 @@ import com.example.data.local.SshKeyEntity
 import com.example.data.local.SyncLogEntity
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
+import com.example.editor.ProjectDependency
 import com.example.git.GitBranchInfo
 import com.example.git.GitCommitInfo
 import com.example.git.GitStatusSummary
@@ -34,6 +35,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class OpenEditorTab(
+    val path: String,
+    val content: String,
+    val isDirty: Boolean = false,
+    val languageOverrideId: String? = null,
+)
+
 data class RepoWorkspaceUiState(
     val repo: RepositoryEntity? = null,
     val status: GitStatusSummary? = null,
@@ -46,6 +54,8 @@ data class RepoWorkspaceUiState(
     val openFilePath: String? = null,
     val openFileContent: String = "",
     val isFileDirty: Boolean = false,
+    val openTabs: List<OpenEditorTab> = emptyList(),
+    val repoDependencies: List<ProjectDependency> = emptyList(),
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val draftCommitMessage: String = "",
@@ -450,6 +460,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val commits = runCatching { repository.getCommits(repo) }.getOrDefault(emptyList())
         val branches = runCatching { repository.getBranches(repo) }.getOrDefault(emptyList())
         val files = runCatching { repository.listFiles(repo, subPath) }.getOrDefault(emptyList())
+        val deps = runCatching { repository.scanRepoDependencies(repo) }.getOrDefault(emptyList())
         val freshRepo = repository.getRepository(repo.id) ?: repo
 
         _workspace.update {
@@ -460,6 +471,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 branches = branches,
                 currentSubPath = subPath,
                 files = files,
+                repoDependencies = deps,
                 isBusy = false,
                 busyMessage = "",
             )
@@ -617,15 +629,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openFileInEditor(relativePath: String) {
+        val existingTab = _workspace.value.openTabs.firstOrNull { it.path == relativePath }
+        if (existingTab != null) {
+            _workspace.update {
+                it.copy(
+                    openFilePath = existingTab.path,
+                    openFileContent = existingTab.content,
+                    isFileDirty = existingTab.isDirty,
+                )
+            }
+            return
+        }
         val repo = _workspace.value.repo ?: return
         viewModelScope.launch {
             runCatching { repository.readFile(repo, relativePath) }
                 .onSuccess { text ->
-                    _workspace.update {
-                        it.copy(
+                    _workspace.update { state ->
+                        val newTab = OpenEditorTab(path = relativePath, content = text, isDirty = false)
+                        val updatedTabs = state.openTabs.filterNot { it.path == relativePath } + newTab
+                        state.copy(
                             openFilePath = relativePath,
                             openFileContent = text,
                             isFileDirty = false,
+                            openTabs = updatedTabs,
                         )
                     }
                 }
@@ -635,8 +661,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectEditorTab(path: String) {
+        val tab = _workspace.value.openTabs.firstOrNull { it.path == path } ?: return
+        _workspace.update {
+            it.copy(
+                openFilePath = tab.path,
+                openFileContent = tab.content,
+                isFileDirty = tab.isDirty,
+            )
+        }
+    }
+
+    fun closeEditorTab(path: String) {
+        _workspace.update { state ->
+            val remaining = state.openTabs.filterNot { it.path == path }
+            if (state.openFilePath != path) {
+                state.copy(openTabs = remaining)
+            } else {
+                val next = remaining.lastOrNull()
+                state.copy(
+                    openTabs = remaining,
+                    openFilePath = next?.path,
+                    openFileContent = next?.content.orEmpty(),
+                    isFileDirty = next?.isDirty ?: false,
+                )
+            }
+        }
+    }
+
+    fun changeEditorLanguage(languageId: String) {
+        val active = _workspace.value.openFilePath ?: return
+        _workspace.update { state ->
+            state.copy(
+                openTabs = state.openTabs.map { tab ->
+                    if (tab.path == active) tab.copy(languageOverrideId = languageId) else tab
+                },
+            )
+        }
+    }
+
     fun updateOpenFileContent(newText: String) {
-        _workspace.update { it.copy(openFileContent = newText, isFileDirty = true) }
+        _workspace.update { state ->
+            val active = state.openFilePath
+            state.copy(
+                openFileContent = newText,
+                isFileDirty = true,
+                openTabs = state.openTabs.map { tab ->
+                    if (tab.path == active) tab.copy(content = newText, isDirty = true) else tab
+                },
+            )
+        }
     }
 
     fun saveOpenFile() {
@@ -646,7 +720,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.writeFile(repo, path, content) }
                 .onSuccess {
-                    _workspace.update { it.copy(isFileDirty = false) }
+                    _workspace.update { state ->
+                        state.copy(
+                            isFileDirty = false,
+                            openTabs = state.openTabs.map { tab ->
+                                if (tab.path == path) tab.copy(isDirty = false) else tab
+                            },
+                        )
+                    }
                     emitMessage("Saved $path")
                     refreshWorkspaceInternal(repo)
                 }
@@ -660,7 +741,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _workspace.update { it.copy(openFilePath = null, openFileContent = "", isFileDirty = false) }
     }
 
-    fun createNewFile(fileName: String) {
+    fun createNewFile(fileName: String, initialContent: String = "") {
         val repo = _workspace.value.repo ?: return
         val clean = fileName.trim().trimStart('/')
         if (clean.isBlank()) return
@@ -668,7 +749,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val relPath = if (prefix.isBlank()) clean else "$prefix/$clean"
         viewModelScope.launch {
             runCatching {
-                repository.writeFile(repo, relPath, "")
+                repository.writeFile(repo, relPath, initialContent)
             }.onSuccess {
                 refreshWorkspaceInternal(repo)
                 openFileInEditor(relPath)
@@ -694,7 +775,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { repository.deleteWorkspaceEntry(repo, relativePath) }
                 .onSuccess {
-                    if (_workspace.value.openFilePath == relativePath) closeEditor()
+                    closeEditorTab(relativePath)
                     emitMessage("Deleted $relativePath")
                     refreshWorkspaceInternal(repo)
                 }
