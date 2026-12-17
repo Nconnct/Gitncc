@@ -149,11 +149,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleOAuthDeepLink(uri: Uri) {
         val code = uri.getQueryParameter("code")
         val error = uri.getQueryParameter("error")
-        val state = uri.getQueryParameter("state")
         if (!error.isNullOrBlank()) {
-            emitMessage("OAuth error: $error")
+            val desc = uri.getQueryParameter("error_description") ?: error
+            _githubState.update { it.copy(isLoading = false, error = desc) }
+            emitMessage("GitHub OAuth error: $desc")
         } else if (!code.isNullOrBlank()) {
-            emitMessage("OAuth callback received (${state ?: "gitnconnect://auth"}).")
+            viewModelScope.launch {
+                _githubState.update { it.copy(isLoading = true, error = null) }
+                repository.exchangeGitHubOAuthCode(code)
+                    .onSuccess { user ->
+                        emitMessage("Signed in to GitHub as @${user.login}")
+                        refreshGitHubRepos()
+                    }
+                    .onFailure { err ->
+                        val msg = err.message ?: "GitHub OAuth exchange failed"
+                        _githubState.update { it.copy(isLoading = false, error = msg) }
+                        emitMessage(msg)
+                    }
+            }
         }
     }
 
@@ -237,6 +250,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         deviceFlowJob?.cancel()
         _githubState.update { it.copy(activeDeviceCode = null, isPollingDeviceFlow = false) }
     }
+
+    fun saveGitHubOAuthConfig(clientId: String, clientSecret: String) {
+        viewModelScope.launch {
+            repository.saveGitHubOAuthClientSecret(clientSecret)
+            if (clientId.isNotBlank()) {
+                repository.updateOAuthClients(
+                    github = clientId,
+                    gitlab = settings.value.gitlabOAuthClientId,
+                    gitea = settings.value.giteaOAuthClientId,
+                    giteaUrl = settings.value.giteaInstanceUrl,
+                )
+            }
+        }
+    }
+
+    fun hasGitHubClientSecret(): Boolean = repository.hasGitHubOAuthClientSecret()
 
     fun signOutGitHub() {
         viewModelScope.launch {

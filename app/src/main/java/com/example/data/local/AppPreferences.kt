@@ -24,7 +24,7 @@ data class UserSettings(
     val aiEnabled: Boolean = true,
     val syncNotificationsEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val githubOAuthClientId: String = "",
+    val githubOAuthClientId: String = AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID,
     val gitlabOAuthClientId: String = "",
     val giteaOAuthClientId: String = "",
     val giteaInstanceUrl: String = "https://gitea.com",
@@ -59,7 +59,8 @@ class AppPreferences(private val context: Context) {
             aiEnabled = prefs[Keys.AI_ENABLED] ?: true,
             syncNotificationsEnabled = prefs[Keys.SYNC_NOTIFICATIONS] ?: true,
             themeMode = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK),
-            githubOAuthClientId = prefs[Keys.GITHUB_CLIENT_ID] ?: "",
+            githubOAuthClientId = prefs[Keys.GITHUB_CLIENT_ID]?.ifBlank { DEFAULT_GITHUB_OAUTH_CLIENT_ID }
+                ?: DEFAULT_GITHUB_OAUTH_CLIENT_ID,
             gitlabOAuthClientId = prefs[Keys.GITLAB_CLIENT_ID] ?: "",
             giteaOAuthClientId = prefs[Keys.GITEA_CLIENT_ID] ?: "",
             giteaInstanceUrl = prefs[Keys.GITEA_INSTANCE_URL] ?: "https://gitea.com",
@@ -134,5 +135,9 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setStartupWizardCompleted(completed: Boolean) {
         context.dataStore.edit { it[Keys.STARTUP_WIZARD_DONE] = completed }
+    }
+
+    companion object {
+        const val DEFAULT_GITHUB_OAUTH_CLIENT_ID = "Ov23li8xnwUGGsyZKu4L"
     }
 }

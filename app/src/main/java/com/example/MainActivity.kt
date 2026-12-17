@@ -308,6 +308,8 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onOpenConnectedRepo = { repoId ->
                         navController.navigate(RepoWorkspaceRoute(repoId))
                     },
+                    hasClientSecret = viewModel.hasGitHubClientSecret(),
+                    onSaveOAuthSecret = viewModel::saveGitHubOAuthConfig,
                 )
             }
 
@@ -441,6 +443,8 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                 manualStartupOpen = false
                 viewModel.dismissStartupWizard()
             },
+            hasClientSecret = viewModel.hasGitHubClientSecret(),
+            onSaveOAuthSecret = viewModel::saveGitHubOAuthConfig,
         )
     }
 }

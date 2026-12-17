@@ -187,6 +187,27 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun pollGitHubDeviceToken(clientId: String, deviceCode: String): Result<String?> =
         githubApi.pollDeviceAccessToken(clientId, deviceCode)
 
+    fun saveGitHubOAuthClientSecret(secret: String) {
+        if (secret.isBlank()) vault.removeSecret(KEY_GITHUB_CLIENT_SECRET)
+        else vault.putSecret(KEY_GITHUB_CLIENT_SECRET, secret.trim())
+    }
+
+    fun hasGitHubOAuthClientSecret(): Boolean = vault.hasSecret(KEY_GITHUB_CLIENT_SECRET)
+
+    suspend fun exchangeGitHubOAuthCode(code: String): Result<GitHubUser> {
+        val clientId = prefs.settings.first().githubOAuthClientId
+            .ifBlank { AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID }
+        val secret = vault.getSecret(KEY_GITHUB_CLIENT_SECRET)
+        if (secret.isBlank()) {
+            return Result.failure(
+                IllegalStateException("Save your GitHub OAuth Client Secret in GitHub Login settings, or use One-Click Device Flow."),
+            )
+        }
+        val tokenRes = githubApi.exchangeAuthorizationCode(clientId, secret, code)
+        val token = tokenRes.getOrElse { return Result.failure(it) }
+        return signInWithGitHubToken(token)
+    }
+
     // --- Local Storage Folder (SAF) Linking ---
 
     fun takeFolderPermission(treeUri: Uri) {
@@ -995,5 +1016,6 @@ class GitNconnectRepository(private val context: Context) {
 
     companion object {
         private const val KEY_GITHUB_TOKEN = "global_github_oauth_pat"
+        private const val KEY_GITHUB_CLIENT_SECRET = "global_github_oauth_client_secret"
     }
 }

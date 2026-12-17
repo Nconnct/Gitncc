@@ -71,6 +71,8 @@ fun StartupConnectSheet(
         autoSync: Boolean,
     ) -> Unit,
     onDismiss: () -> Unit,
+    hasClientSecret: Boolean = false,
+    onSaveOAuthSecret: (String, String) -> Unit = { _, _ -> },
 ) {
     var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFolderName by remember { mutableStateOf("") }
@@ -154,6 +156,8 @@ fun StartupConnectSheet(
                     onSignInToken = onSignInToken,
                     onStartDeviceFlow = onStartDeviceFlow,
                     onCancelDeviceFlow = onCancelDeviceFlow,
+                    hasClientSecret = hasClientSecret,
+                    onSaveOAuthSecret = onSaveOAuthSecret,
                 )
 
                 if (selectedFolderUri != null) {

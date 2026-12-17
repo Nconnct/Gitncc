@@ -197,6 +197,7 @@ class GitNconnectUnitTest {
         assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("App.tsx"))
         assertEquals("application/octet-stream", LocalFolderBridge.guessMimeType("README.md"))
         assertEquals("text/plain", LocalFolderBridge.guessMimeType("notes.txt"))
+        assertEquals("Ov23li8xnwUGGsyZKu4L", com.example.data.local.AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID)
     }
 
     private fun buildTestGgufHeader(

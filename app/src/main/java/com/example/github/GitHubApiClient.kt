@@ -264,6 +264,38 @@ class GitHubApiClient {
             }
         }
 
+    suspend fun exchangeAuthorizationCode(
+        clientId: String,
+        clientSecret: String,
+        code: String,
+        redirectUri: String = "gitnconnect://auth",
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val form = FormBody.Builder()
+                .add("client_id", clientId.trim())
+                .add("client_secret", clientSecret.trim())
+                .add("code", code.trim())
+                .add("redirect_uri", redirectUri)
+                .build()
+            val req = Request.Builder()
+                .url("https://github.com/login/oauth/access_token")
+                .addHeader("Accept", "application/json")
+                .post(form)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("OAuth code exchange failed (HTTP ${resp.code})")
+                val obj = json.parseToJsonElement(body).jsonObject
+                val token = obj["access_token"]?.jsonPrimitive?.contentOrNull
+                if (!token.isNullOrBlank()) return@runCatching token
+                val err = obj["error_description"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["error"]?.jsonPrimitive?.contentOrNull
+                    ?: "OAuth exchange failed"
+                error(err)
+            }
+        }
+    }
+
     private fun extractMessage(body: String): String {
         return runCatching {
             json.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.contentOrNull

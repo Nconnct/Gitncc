@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -103,6 +105,8 @@ fun GitHubScreen(
         autoSync: Boolean,
     ) -> Unit,
     onOpenConnectedRepo: (String) -> Unit,
+    hasClientSecret: Boolean = false,
+    onSaveOAuthSecret: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val isSignedIn = settings.githubLogin.isNotBlank()
@@ -190,6 +194,8 @@ fun GitHubScreen(
                         onSignInToken = onSignInToken,
                         onStartDeviceFlow = onStartDeviceFlow,
                         onCancelDeviceFlow = onCancelDeviceFlow,
+                        hasClientSecret = hasClientSecret,
+                        onSaveOAuthSecret = onSaveOAuthSecret,
                         modifier = Modifier
                             .weight(1f)
                             .verticalScroll(rememberScrollState()),
@@ -283,6 +289,19 @@ fun GitHubScreen(
     }
 }
 
+private fun launchCustomTab(context: Context, url: String) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        val extras = Bundle().apply {
+            putBinder("android.support.customtabs.extra.SESSION", null)
+        }
+        putExtras(extras)
+        putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+        putExtra("androidx.browser.customtabs.extra.COLOR_SCHEME", 2)
+        putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF151D30.toInt())
+    }
+    context.startActivity(intent)
+}
+
 @Composable
 fun GitHubSignInCard(
     savedClientId: String,
@@ -291,19 +310,24 @@ fun GitHubSignInCard(
     onStartDeviceFlow: (String) -> Unit,
     onCancelDeviceFlow: () -> Unit,
     modifier: Modifier = Modifier,
+    hasClientSecret: Boolean = false,
+    onSaveOAuthSecret: (clientId: String, clientSecret: String) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var tokenInput by remember { mutableStateOf("") }
-    var clientIdInput by remember(savedClientId) { mutableStateOf(savedClientId) }
-    var showTokenFallback by remember { mutableStateOf(savedClientId.isBlank()) }
+    var clientIdInput by remember(savedClientId) {
+        mutableStateOf(savedClientId.ifBlank { "Ov23li8xnwUGGsyZKu4L" })
+    }
+    var clientSecretInput by remember { mutableStateOf("") }
+    var showAdvancedOptions by remember { mutableStateOf(false) }
 
-    // Automatically copy code and open GitHub Device Verification when OAuth code arrives
+    // Automatically copy code and open GitHub Verify Session Custom Tab when Device Flow code arrives
     LaunchedEffect(githubState.activeDeviceCode?.deviceCode) {
         val active = githubState.activeDeviceCode ?: return@LaunchedEffect
         clipboard.setText(AnnotatedString(active.userCode))
         runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(active.verificationUri)))
+            launchCustomTab(context, active.verificationUri)
         }
     }
 
@@ -318,9 +342,9 @@ fun GitHubSignInCard(
             shape = RoundedCornerShape(20.dp),
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("One-Click GitHub OAuth Login", style = MaterialTheme.typography.titleLarge)
+                Text("Continue with GitHub", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "Connect your GitHub account to browse all public & private repositories, create repos, and sync two-way with your phone storage folder.",
+                    "One-tap OAuth verification for GitNconnect (${clientIdInput.take(10)}...). Sign in to manage all your public & private repositories and auto-sync folders.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -333,69 +357,94 @@ fun GitHubSignInCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Code copied! Paste & Authorize in GitHub:", style = MaterialTheme.typography.labelMedium)
+                            Text("Code copied! Paste into GitHub & tap Continue:", style = MaterialTheme.typography.labelMedium)
                             Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(activeCode.userCode))
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse(activeCode.verificationUri)),
-                                        )
+                                        launchCustomTab(context, activeCode.verificationUri)
                                     },
-                                ) { Text("Re-open GitHub") }
+                                ) { Text("Verify Session") }
                                 TextButton(onClick = onCancelDeviceFlow) { Text("Cancel") }
                             }
                         }
                     }
                 } else {
-                    if (clientIdInput.isBlank()) {
-                        OutlinedButton(
-                            onClick = {
-                                val createAppUrl =
-                                    "https://github.com/settings/applications/new" +
-                                        "?oauth_application[name]=GitNconnect" +
-                                        "&oauth_application[url]=https://github.com" +
-                                        "&oauth_application[callback_url]=gitnconnect://auth"
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(createAppUrl)))
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Setup OAuth App (Tick 'Enable Device Flow')")
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = clientIdInput,
-                        onValueChange = { clientIdInput = it },
-                        label = { Text("GitHub OAuth Client ID (saved once)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
                     Button(
-                        onClick = { onStartDeviceFlow(clientIdInput) },
-                        enabled = clientIdInput.isNotBlank() && !githubState.isLoading,
+                        onClick = {
+                            val effectiveId = clientIdInput.trim().ifBlank { "Ov23li8xnwUGGsyZKu4L" }
+                            if (clientSecretInput.isNotBlank()) {
+                                onSaveOAuthSecret(effectiveId, clientSecretInput)
+                            }
+                            if (hasClientSecret || clientSecretInput.isNotBlank()) {
+                                val authUrl = "https://github.com/login/oauth/authorize" +
+                                    "?client_id=${Uri.encode(effectiveId)}" +
+                                    "&redirect_uri=${Uri.encode("gitnconnect://auth")}" +
+                                    "&scope=${Uri.encode("repo read:user user:email")}"
+                                launchCustomTab(context, authUrl)
+                            } else {
+                                onStartDeviceFlow(effectiveId)
+                            }
+                        },
+                        enabled = !githubState.isLoading,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(50.dp)
+                            .height(52.dp)
                             .testTag("github_oneclick_oauth_button"),
                     ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text("1-Click GitHub OAuth Login")
                     }
                 }
 
                 TextButton(
-                    onClick = { showTokenFallback = !showTokenFallback },
+                    onClick = { showAdvancedOptions = !showAdvancedOptions },
                     modifier = Modifier.align(Alignment.End),
                 ) {
-                    Text(if (showTokenFallback) "Hide Instant Token Sign-In" else "Instant Token Sign-In (No OAuth App)")
+                    Text(if (showAdvancedOptions) "Hide OAuth & Token Options" else "Direct Callback Secret / Token Sign-In")
                 }
 
-                AnimatedVisibility(visible = showTokenFallback) {
+                AnimatedVisibility(visible = showAdvancedOptions) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = clientIdInput,
+                            onValueChange = { clientIdInput = it },
+                            label = { Text("GitHub App Client ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = clientSecretInput,
+                            onValueChange = { clientSecretInput = it },
+                            label = {
+                                Text(
+                                    if (hasClientSecret) "Client Secret saved (optional update)"
+                                    else "Optional Client Secret (enables zero-code redirect)",
+                                )
+                            },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (clientSecretInput.isNotBlank()) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val effectiveId = clientIdInput.trim().ifBlank { "Ov23li8xnwUGGsyZKu4L" }
+                                    onSaveOAuthSecret(effectiveId, clientSecretInput)
+                                    val authUrl = "https://github.com/login/oauth/authorize" +
+                                        "?client_id=${Uri.encode(effectiveId)}" +
+                                        "&redirect_uri=${Uri.encode("gitnconnect://auth")}" +
+                                        "&scope=${Uri.encode("repo read:user user:email")}"
+                                    launchCustomTab(context, authUrl)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Save Secret & Verify Session (Zero-Code)")
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -403,12 +452,10 @@ fun GitHubSignInCard(
                             FilledTonalButton(
                                 onClick = {
                                     val url = "https://github.com/settings/tokens/new?description=GitNconnect+Android&scopes=repo,read:user,user:email"
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    launchCustomTab(context, url)
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
                                 Text("Get Token")
                             }
                             Button(
@@ -433,7 +480,7 @@ fun GitHubSignInCard(
                         OutlinedTextField(
                             value = tokenInput,
                             onValueChange = { tokenInput = it },
-                            label = { Text("Or enter token (ghp_... / github_pat_...)") },
+                            label = { Text("Or paste token (ghp_... / github_pat_...)") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier
