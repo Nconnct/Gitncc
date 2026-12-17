@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.ai.AiStreamClient
@@ -29,6 +30,11 @@ import com.example.git.GitStatusSummary
 import com.example.git.GitSyncResult
 import com.example.git.RepoFileEntry
 import com.example.git.SshKeyGenerator
+import com.example.github.GitHubApiClient
+import com.example.github.GitHubDeviceCode
+import com.example.github.GitHubRepo
+import com.example.github.GitHubUser
+import com.example.sync.LocalFolderBridge
 import com.example.sync.SyncScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -49,6 +55,8 @@ class GitNconnectRepository(private val context: Context) {
     val vault = SecretVault(context)
     val gitEngine = GitEngine()
     val aiClient = AiStreamClient()
+    val githubApi = GitHubApiClient()
+    val folderBridge = LocalFolderBridge(context)
 
     private val reposRootDir: File
         get() = File(context.filesDir, "repos").apply { if (!exists()) mkdirs() }
@@ -128,6 +136,103 @@ class GitNconnectRepository(private val context: Context) {
         }
     }
 
+    // --- GitHub Auth & Repo Management ---
+
+    suspend fun signInWithGitHubToken(token: String): Result<GitHubUser> {
+        val res = githubApi.fetchAuthenticatedUser(token)
+        res.onSuccess { user ->
+            vault.putSecret(KEY_GITHUB_TOKEN, token.trim())
+            prefs.saveGitHubProfile(
+                login = user.login,
+                displayName = user.name,
+                email = user.email,
+                avatarUrl = user.avatarUrl,
+            )
+        }
+        return res
+    }
+
+    suspend fun signOutGitHub() {
+        vault.removeSecret(KEY_GITHUB_TOKEN)
+        prefs.clearGitHubProfile()
+    }
+
+    fun hasGitHubSession(): Boolean = vault.hasSecret(KEY_GITHUB_TOKEN)
+
+    suspend fun fetchAllGitHubRepos(): Result<List<GitHubRepo>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.fetchAllRepositories(token)
+    }
+
+    suspend fun createGitHubRepository(
+        name: String,
+        description: String,
+        isPrivate: Boolean,
+    ): Result<GitHubRepo> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.createRepository(token, name, description, isPrivate, autoInit = true)
+    }
+
+    suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> =
+        githubApi.requestDeviceCode(clientId)
+
+    suspend fun pollGitHubDeviceToken(clientId: String, deviceCode: String): Result<String?> =
+        githubApi.pollDeviceAccessToken(clientId, deviceCode)
+
+    // --- Local Storage Folder (SAF) Linking ---
+
+    fun takeFolderPermission(treeUri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }
+    }
+
+    suspend fun linkLocalFolder(repoId: String, treeUri: Uri): RepositoryEntity {
+        takeFolderPermission(treeUri)
+        val repo = repoDao.getById(repoId) ?: error("Repository not found")
+        val folderName = folderBridge.resolveFolderDisplayName(treeUri)
+        val dir = File(repo.localPath)
+
+        // First pull any files already in the phone folder into the repo, then mirror repo -> folder
+        val toRepo = folderBridge.syncFolderToRepo(treeUri, dir)
+        val toFolder = folderBridge.syncRepoToFolder(treeUri, dir)
+
+        val updated = repo.copy(
+            linkedFolderUri = treeUri.toString(),
+            linkedFolderName = folderName,
+            autoCommitOnSync = true,
+            lastFolderSyncAt = System.currentTimeMillis(),
+            lastSyncMessage = "Linked folder '$folderName' (${toRepo.copiedToRepo} from folder, ${toFolder.copiedToFolder} to folder)",
+        )
+        repoDao.update(updated)
+        syncLogDao.insert(
+            SyncLogEntity(
+                repoId = repo.id,
+                repoName = repo.name,
+                operation = "LINK_FOLDER",
+                status = SyncStatus.SUCCESS.name,
+                message = "Linked phone folder '$folderName'",
+                filesChanged = toRepo.totalChanges + toFolder.totalChanges,
+            ),
+        )
+        return updated
+    }
+
+    suspend fun unlinkLocalFolder(repoId: String) {
+        val repo = repoDao.getById(repoId) ?: return
+        repoDao.update(
+            repo.copy(
+                linkedFolderUri = "",
+                linkedFolderName = "",
+            ),
+        )
+    }
+
+    // --- Repository Lifecycle & Two-Way Sync ---
+
     suspend fun initLocalRepository(
         name: String,
         defaultBranch: String,
@@ -137,6 +242,8 @@ class GitNconnectRepository(private val context: Context) {
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        linkedFolderUri: Uri? = null,
+        autoCommitOnSync: Boolean = true,
     ): RepositoryEntity {
         val cleanName = name.trim().ifEmpty { "untitled-repo" }
         val id = UUID.randomUUID().toString()
@@ -155,6 +262,26 @@ class GitNconnectRepository(private val context: Context) {
         val credRef = if (token.isNotBlank()) "repo_token_$id" else ""
         if (credRef.isNotBlank()) vault.putSecret(credRef, token)
 
+        var folderUriStr = ""
+        var folderName = ""
+        if (linkedFolderUri != null) {
+            takeFolderPermission(linkedFolderUri)
+            folderUriStr = linkedFolderUri.toString()
+            folderName = folderBridge.resolveFolderDisplayName(linkedFolderUri)
+            folderBridge.syncFolderToRepo(linkedFolderUri, dir)
+            val postFolderStatus = gitEngine.getStatus(dir)
+            if (!postFolderStatus.isClean) {
+                gitEngine.stageAll(dir)
+                gitEngine.commit(
+                    dir,
+                    "feat: import initial files from $folderName",
+                    userSettings.authorName,
+                    userSettings.authorEmail,
+                )
+            }
+            folderBridge.syncRepoToFolder(linkedFolderUri, dir)
+        }
+
         val entity = RepositoryEntity(
             id = id,
             name = cleanName,
@@ -168,10 +295,14 @@ class GitNconnectRepository(private val context: Context) {
             syncIntervalMinutes = intervalMinutes,
             wifiOnly = wifiOnly,
             lastSyncStatus = SyncStatus.SUCCESS.name,
-            lastSyncMessage = "Initialized locally",
+            lastSyncMessage = if (folderName.isNotBlank()) "Initialized & linked to '$folderName'" else "Initialized locally",
             lastSyncedAt = System.currentTimeMillis(),
             hasLfsFilter = status.hasLfsFilter,
             hasCryptFilter = status.hasCryptFilter,
+            linkedFolderUri = folderUriStr,
+            linkedFolderName = folderName,
+            autoCommitOnSync = autoCommitOnSync,
+            lastFolderSyncAt = if (folderUriStr.isNotBlank()) System.currentTimeMillis() else 0L,
         )
         repoDao.upsert(entity)
         syncLogDao.insert(
@@ -184,6 +315,7 @@ class GitNconnectRepository(private val context: Context) {
             ),
         )
         SyncScheduler.scheduleRepoPeriodicSync(context, entity)
+        prefs.setStartupWizardCompleted(true)
         return entity
     }
 
@@ -196,22 +328,31 @@ class GitNconnectRepository(private val context: Context) {
         intervalMinutes: Int,
         wifiOnly: Boolean,
         syncSubmodules: Boolean,
-        onProgress: (String) -> Unit,
+        linkedFolderUri: Uri? = null,
+        autoCommitOnSync: Boolean = true,
+        onProgress: (String) -> Unit = {},
     ): RepositoryEntity {
         val cleanUrl = remoteUrl.trim()
         require(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-            "Use an HTTPS or HTTP repository URL (SSH remote transport is configured via public key export; HTTPS + token is supported for direct clone)."
+            "Use an HTTPS or HTTP repository URL."
         }
         val inferredName = name.trim().ifEmpty {
             cleanUrl.substringAfterLast('/').removeSuffix(".git").ifEmpty { "cloned-repo" }
         }
         val id = UUID.randomUUID().toString()
         val dir = File(reposRootDir, id)
+        val userSettings = prefs.settings.first()
+
+        val effectiveUser = username.trim().ifBlank { userSettings.githubLogin }
+        val effectiveToken = token.ifBlank {
+            if (cleanUrl.contains("github.com", ignoreCase = true)) vault.getSecret(KEY_GITHUB_TOKEN) else ""
+        }
+
         val status = gitEngine.cloneRepository(
             remoteUrl = cleanUrl,
             repoDir = dir,
-            username = username.trim(),
-            token = token,
+            username = effectiveUser,
+            token = effectiveToken,
             syncSubmodules = syncSubmodules,
             onProgress = onProgress,
         )
@@ -219,24 +360,49 @@ class GitNconnectRepository(private val context: Context) {
         val credRef = if (token.isNotBlank()) "repo_token_$id" else ""
         if (credRef.isNotBlank()) vault.putSecret(credRef, token)
 
+        var folderUriStr = ""
+        var folderName = ""
+        if (linkedFolderUri != null) {
+            onProgress("Mirroring repository into local folder...")
+            takeFolderPermission(linkedFolderUri)
+            folderUriStr = linkedFolderUri.toString()
+            folderName = folderBridge.resolveFolderDisplayName(linkedFolderUri)
+            folderBridge.syncFolderToRepo(linkedFolderUri, dir)
+            val afterFolderStatus = gitEngine.getStatus(dir)
+            if (!afterFolderStatus.isClean && autoCommitOnSync) {
+                gitEngine.stageAll(dir)
+                gitEngine.commit(
+                    dir,
+                    "sync: merge initial files from $folderName",
+                    userSettings.authorName,
+                    userSettings.authorEmail,
+                )
+            }
+            folderBridge.syncRepoToFolder(linkedFolderUri, dir)
+        }
+
         val entity = RepositoryEntity(
             id = id,
             name = inferredName,
             remoteUrl = cleanUrl,
             localPath = dir.absolutePath,
             currentBranch = status.currentBranch,
-            authType = if (token.isNotBlank()) AuthType.HTTPS_TOKEN.name else AuthType.NONE.name,
-            username = username.trim(),
+            authType = if (effectiveToken.isNotBlank()) AuthType.HTTPS_TOKEN.name else AuthType.NONE.name,
+            username = effectiveUser,
             credentialRef = credRef,
             autoSyncEnabled = autoSync,
             syncIntervalMinutes = intervalMinutes,
             wifiOnly = wifiOnly,
             syncSubmodules = syncSubmodules,
             lastSyncStatus = SyncStatus.SUCCESS.name,
-            lastSyncMessage = "Cloned ${status.currentBranch}",
+            lastSyncMessage = if (folderName.isNotBlank()) "Cloned & linked to '$folderName'" else "Cloned ${status.currentBranch}",
             lastSyncedAt = System.currentTimeMillis(),
             hasLfsFilter = status.hasLfsFilter,
             hasCryptFilter = status.hasCryptFilter,
+            linkedFolderUri = folderUriStr,
+            linkedFolderName = folderName,
+            autoCommitOnSync = autoCommitOnSync,
+            lastFolderSyncAt = if (folderUriStr.isNotBlank()) System.currentTimeMillis() else 0L,
         )
         repoDao.upsert(entity)
         syncLogDao.insert(
@@ -245,21 +411,60 @@ class GitNconnectRepository(private val context: Context) {
                 repoName = inferredName,
                 operation = "CLONE",
                 status = SyncStatus.SUCCESS.name,
-                message = "Cloned from $cleanUrl",
+                message = if (folderName.isNotBlank()) "Cloned & mirrored to '$folderName'" else "Cloned from $cleanUrl",
             ),
         )
         SyncScheduler.scheduleRepoPeriodicSync(context, entity)
+        prefs.setStartupWizardCompleted(true)
         return entity
     }
 
     suspend fun syncRepository(repoId: String): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
         repoDao.update(repo.copy(lastSyncStatus = SyncStatus.SYNCING.name))
-        val token = vault.getSecret(repo.credentialRef)
+        val dir = File(repo.localPath)
+        val userSettings = prefs.settings.first()
+        val (effectiveUser, effectiveToken) = resolveCredentials(repo, userSettings)
+
+        var folderToRepoChanges = 0
+        var autoCommitted = false
+
+        // 1. Mirror changes from user's local storage folder -> Git working tree
+        if (repo.linkedFolderUri.isNotBlank()) {
+            val uri = Uri.parse(repo.linkedFolderUri)
+            val summary = runCatching { folderBridge.syncFolderToRepo(uri, dir) }.getOrNull()
+            folderToRepoChanges = summary?.totalChanges ?: 0
+        }
+
+        // 2. Auto-commit local/folder changes when enabled
+        val preSyncStatus = runCatching { gitEngine.getStatus(dir) }.getOrNull()
+        if (repo.autoCommitOnSync && preSyncStatus != null && !preSyncStatus.isClean && preSyncStatus.conflicts.isEmpty()) {
+            runCatching {
+                gitEngine.stageAll(dir)
+                val diff = gitEngine.getWorkingTreeDiff(dir)
+                val autoMsg = if (repo.linkedFolderName.isNotBlank()) {
+                    "${LocalDiffIntelligence.generateCommitMessage(preSyncStatus, diff)} (${repo.linkedFolderName})"
+                } else {
+                    LocalDiffIntelligence.generateCommitMessage(preSyncStatus, diff)
+                }
+                gitEngine.commit(dir, autoMsg, userSettings.authorName, userSettings.authorEmail)
+                autoCommitted = true
+            }
+        }
+
+        // 3. Git pull + push with remote
         val result = runCatching {
-            gitEngine.sync(File(repo.localPath), repo.username, token)
+            gitEngine.sync(dir, effectiveUser, effectiveToken)
         }.getOrElse { err ->
             GitSyncResult(false, message = err.message ?: "Sync failed", currentBranch = repo.currentBranch)
+        }
+
+        // 4. Mirror updated repo files back to linked local storage folder
+        var repoToFolderChanges = 0
+        if (result.success && repo.linkedFolderUri.isNotBlank()) {
+            val uri = Uri.parse(repo.linkedFolderUri)
+            val summary = runCatching { folderBridge.syncRepoToFolder(uri, dir) }.getOrNull()
+            repoToFolderChanges = summary?.totalChanges ?: 0
         }
 
         val statusEnum = when {
@@ -267,13 +472,22 @@ class GitNconnectRepository(private val context: Context) {
             result.success -> SyncStatus.SUCCESS
             else -> SyncStatus.ERROR
         }
-        val freshStatus = runCatching { gitEngine.getStatus(File(repo.localPath)) }.getOrNull()
+        val freshStatus = runCatching { gitEngine.getStatus(dir) }.getOrNull()
+        val combinedMsg = buildString {
+            append(result.message)
+            if (repo.linkedFolderName.isNotBlank()) {
+                append(" • Folder '${repo.linkedFolderName}': $folderToRepoChanges→repo, $repoToFolderChanges→folder")
+            }
+            if (autoCommitted) append(" • Auto-committed")
+        }
+
         repoDao.update(
             repo.copy(
                 currentBranch = result.currentBranch,
                 lastSyncStatus = statusEnum.name,
-                lastSyncMessage = result.message,
+                lastSyncMessage = combinedMsg,
                 lastSyncedAt = System.currentTimeMillis(),
+                lastFolderSyncAt = if (repo.linkedFolderUri.isNotBlank()) System.currentTimeMillis() else repo.lastFolderSyncAt,
                 hasLfsFilter = freshStatus?.hasLfsFilter ?: repo.hasLfsFilter,
                 hasCryptFilter = freshStatus?.hasCryptFilter ?: repo.hasCryptFilter,
             ),
@@ -284,20 +498,25 @@ class GitNconnectRepository(private val context: Context) {
                 repoName = repo.name,
                 operation = "SYNC",
                 status = statusEnum.name,
-                message = result.message,
-                filesChanged = result.filesChanged,
+                message = combinedMsg,
+                filesChanged = result.filesChanged + folderToRepoChanges + repoToFolderChanges,
             ),
         )
-        return result
+        return result.copy(message = combinedMsg)
     }
 
     suspend fun pullRepository(repoId: String): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
-        val token = vault.getSecret(repo.credentialRef)
+        val userSettings = prefs.settings.first()
+        val (user, token) = resolveCredentials(repo, userSettings)
+        val dir = File(repo.localPath)
         val result = runCatching {
-            gitEngine.pull(File(repo.localPath), repo.username, token)
+            gitEngine.pull(dir, user, token)
         }.getOrElse { err ->
             GitSyncResult(false, message = err.message ?: "Pull failed", currentBranch = repo.currentBranch)
+        }
+        if (result.success && repo.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
         }
         val statusEnum = when {
             result.hasConflicts -> SyncStatus.CONFLICT
@@ -326,9 +545,10 @@ class GitNconnectRepository(private val context: Context) {
 
     suspend fun pushRepository(repoId: String): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
-        val token = vault.getSecret(repo.credentialRef)
+        val userSettings = prefs.settings.first()
+        val (user, token) = resolveCredentials(repo, userSettings)
         val result = runCatching {
-            gitEngine.push(File(repo.localPath), repo.username, token)
+            gitEngine.push(File(repo.localPath), user, token)
         }.getOrElse { err ->
             GitSyncResult(false, message = err.message ?: "Push failed", currentBranch = repo.currentBranch)
         }
@@ -354,11 +574,26 @@ class GitNconnectRepository(private val context: Context) {
         return result
     }
 
+    private fun resolveCredentials(repo: RepositoryEntity, userSettings: UserSettings): Pair<String, String> {
+        val repoToken = vault.getSecret(repo.credentialRef)
+        if (repoToken.isNotBlank()) {
+            return repo.username.ifBlank { userSettings.githubLogin } to repoToken
+        }
+        if (repo.remoteUrl.contains("github.com", ignoreCase = true)) {
+            val ghToken = vault.getSecret(KEY_GITHUB_TOKEN)
+            if (ghToken.isNotBlank()) {
+                return repo.username.ifBlank { userSettings.githubLogin } to ghToken
+            }
+        }
+        return repo.username to ""
+    }
+
     suspend fun updateRepoSyncSettings(
         repoId: String,
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        autoCommitOnSync: Boolean,
         remoteUrl: String,
         username: String,
         newToken: String?,
@@ -386,6 +621,7 @@ class GitNconnectRepository(private val context: Context) {
             autoSyncEnabled = autoSync,
             syncIntervalMinutes = intervalMinutes.coerceAtLeast(15),
             wifiOnly = wifiOnly,
+            autoCommitOnSync = autoCommitOnSync,
         )
         repoDao.update(updated)
         SyncScheduler.scheduleRepoPeriodicSync(context, updated)
@@ -405,7 +641,11 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun getRepository(repoId: String): RepositoryEntity? = repoDao.getById(repoId)
 
     suspend fun getStatus(repo: RepositoryEntity): GitStatusSummary {
-        val status = gitEngine.getStatus(File(repo.localPath))
+        val dir = File(repo.localPath)
+        if (repo.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncFolderToRepo(Uri.parse(repo.linkedFolderUri), dir) }
+        }
+        val status = gitEngine.getStatus(dir)
         if (status.currentBranch != repo.currentBranch ||
             status.hasLfsFilter != repo.hasLfsFilter ||
             status.hasCryptFilter != repo.hasCryptFilter
@@ -468,7 +708,11 @@ class GitNconnectRepository(private val context: Context) {
     }
 
     suspend fun checkoutBranch(repo: RepositoryEntity, shortName: String) {
-        gitEngine.checkoutBranch(File(repo.localPath), shortName)
+        val dir = File(repo.localPath)
+        gitEngine.checkoutBranch(dir, shortName)
+        if (repo.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
+        }
         val newBranch = shortName.removePrefix("origin/")
         repoDao.update(repo.copy(currentBranch = newBranch))
     }
@@ -479,14 +723,24 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun readFile(repo: RepositoryEntity, path: String): String =
         gitEngine.readFileText(File(repo.localPath), path)
 
-    suspend fun writeFile(repo: RepositoryEntity, path: String, content: String) =
-        gitEngine.writeFileText(File(repo.localPath), path, content)
+    suspend fun writeFile(repo: RepositoryEntity, path: String, content: String) {
+        val dir = File(repo.localPath)
+        gitEngine.writeFileText(dir, path, content)
+        if (repo.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
+        }
+    }
 
     suspend fun createFolder(repo: RepositoryEntity, path: String) =
         gitEngine.createFolder(File(repo.localPath), path)
 
-    suspend fun deleteWorkspaceEntry(repo: RepositoryEntity, path: String) =
-        gitEngine.deleteEntry(File(repo.localPath), path)
+    suspend fun deleteWorkspaceEntry(repo: RepositoryEntity, path: String) {
+        val dir = File(repo.localPath)
+        gitEngine.deleteEntry(dir, path)
+        if (repo.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
+        }
+    }
 
     // --- Backup & Restore (Unlimited Repositories, zero culling) ---
 
@@ -529,6 +783,9 @@ class GitNconnectRepository(private val context: Context) {
                 syncSubmodules = dto.syncSubmodules,
                 lastSyncStatus = SyncStatus.IDLE.name,
                 lastSyncMessage = "Restored from backup",
+                linkedFolderUri = dto.linkedFolderUri,
+                linkedFolderName = dto.linkedFolderName,
+                autoCommitOnSync = dto.autoCommitOnSync,
             )
             repoDao.upsert(entity)
             SyncScheduler.scheduleRepoPeriodicSync(context, entity)
@@ -713,6 +970,7 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun setThemeMode(mode: ThemeMode) = prefs.setThemeMode(mode)
     suspend fun updateOAuthClients(github: String, gitlab: String, gitea: String, giteaUrl: String) =
         prefs.updateOAuthClients(github, gitlab, gitea, giteaUrl)
+    suspend fun setStartupWizardCompleted(completed: Boolean) = prefs.setStartupWizardCompleted(completed)
 
     private fun resolveDisplayName(uri: Uri): String? {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -722,5 +980,9 @@ class GitNconnectRepository(private val context: Context) {
             }
         }
         return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    companion object {
+        private const val KEY_GITHUB_TOKEN = "global_github_oauth_pat"
     }
 }

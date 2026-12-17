@@ -6,6 +6,9 @@ import kotlinx.serialization.Serializable
 data object RepositoriesRoute
 
 @Serializable
+data object GitHubRoute
+
+@Serializable
 data class RepoWorkspaceRoute(val repoId: String)
 
 @Serializable

@@ -1,10 +1,9 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -27,7 +25,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -56,6 +53,8 @@ fun RepoWorkspaceScreen(
     onSyncNow: (String) -> Unit,
     onPull: () -> Unit,
     onPush: () -> Unit,
+    onLinkFolder: (String, Uri) -> Unit,
+    onUnlinkFolder: (String) -> Unit,
     onStageFile: (String) -> Unit,
     onStageAll: () -> Unit,
     onUnstageFile: (String) -> Unit,
@@ -79,6 +78,7 @@ fun RepoWorkspaceScreen(
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        autoCommitOnSync: Boolean,
         remoteUrl: String,
         username: String,
         newToken: String?,
@@ -212,7 +212,10 @@ fun RepoWorkspaceScreen(
                 } else {
                     when (selectedTab) {
                         0 -> WorkspaceChangesTab(
+                            repo = repo,
                             state = state,
+                            onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
+                            onSyncNow = { onSyncNow(repo.id) },
                             onStageFile = onStageFile,
                             onStageAll = onStageAll,
                             onUnstageFile = onUnstageFile,
@@ -236,6 +239,8 @@ fun RepoWorkspaceScreen(
                         2 -> WorkspaceHistoryAndConfigTab(
                             repo = repo,
                             state = state,
+                            onLinkFolder = { uri -> onLinkFolder(repo.id, uri) },
+                            onUnlinkFolder = { onUnlinkFolder(repo.id) },
                             onInspectCommitDiff = onInspectCommitDiff,
                             onCreateBranch = onCreateBranch,
                             onCheckoutBranch = onCheckoutBranch,

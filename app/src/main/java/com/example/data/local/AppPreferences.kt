@@ -28,6 +28,10 @@ data class UserSettings(
     val gitlabOAuthClientId: String = "",
     val giteaOAuthClientId: String = "",
     val giteaInstanceUrl: String = "https://gitea.com",
+    val githubLogin: String = "",
+    val githubDisplayName: String = "",
+    val githubAvatarUrl: String = "",
+    val hasCompletedStartupWizard: Boolean = false,
 )
 
 class AppPreferences(private val context: Context) {
@@ -41,6 +45,10 @@ class AppPreferences(private val context: Context) {
         val GITLAB_CLIENT_ID = stringPreferencesKey("gitlab_oauth_client_id")
         val GITEA_CLIENT_ID = stringPreferencesKey("gitea_oauth_client_id")
         val GITEA_INSTANCE_URL = stringPreferencesKey("gitea_instance_url")
+        val GITHUB_LOGIN = stringPreferencesKey("github_login")
+        val GITHUB_DISPLAY_NAME = stringPreferencesKey("github_display_name")
+        val GITHUB_AVATAR_URL = stringPreferencesKey("github_avatar_url")
+        val STARTUP_WIZARD_DONE = booleanPreferencesKey("startup_wizard_done")
     }
 
     val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -55,6 +63,10 @@ class AppPreferences(private val context: Context) {
             gitlabOAuthClientId = prefs[Keys.GITLAB_CLIENT_ID] ?: "",
             giteaOAuthClientId = prefs[Keys.GITEA_CLIENT_ID] ?: "",
             giteaInstanceUrl = prefs[Keys.GITEA_INSTANCE_URL] ?: "https://gitea.com",
+            githubLogin = prefs[Keys.GITHUB_LOGIN] ?: "",
+            githubDisplayName = prefs[Keys.GITHUB_DISPLAY_NAME] ?: "",
+            githubAvatarUrl = prefs[Keys.GITHUB_AVATAR_URL] ?: "",
+            hasCompletedStartupWizard = prefs[Keys.STARTUP_WIZARD_DONE] ?: false,
         )
     }
 
@@ -89,5 +101,32 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.GITEA_CLIENT_ID] = giteaClientId.trim()
             prefs[Keys.GITEA_INSTANCE_URL] = giteaInstanceUrl.trim().ifEmpty { "https://gitea.com" }
         }
+    }
+
+    suspend fun saveGitHubProfile(
+        login: String,
+        displayName: String,
+        email: String,
+        avatarUrl: String,
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_LOGIN] = login
+            prefs[Keys.GITHUB_DISPLAY_NAME] = displayName
+            prefs[Keys.GITHUB_AVATAR_URL] = avatarUrl
+            if (displayName.isNotBlank()) prefs[Keys.AUTHOR_NAME] = displayName
+            if (email.isNotBlank()) prefs[Keys.AUTHOR_EMAIL] = email
+        }
+    }
+
+    suspend fun clearGitHubProfile() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_LOGIN] = ""
+            prefs[Keys.GITHUB_DISPLAY_NAME] = ""
+            prefs[Keys.GITHUB_AVATAR_URL] = ""
+        }
+    }
+
+    suspend fun setStartupWizardCompleted(completed: Boolean) {
+        context.dataStore.edit { it[Keys.STARTUP_WIZARD_DONE] = completed }
     }
 }

@@ -18,7 +18,10 @@ import com.example.git.GitBranchInfo
 import com.example.git.GitCommitInfo
 import com.example.git.GitStatusSummary
 import com.example.git.RepoFileEntry
+import com.example.github.GitHubDeviceCode
+import com.example.github.GitHubRepo
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -66,6 +70,14 @@ data class AiStudioUiState(
     val testResult: String? = null,
 )
 
+data class GitHubUiState(
+    val isLoading: Boolean = false,
+    val repos: List<GitHubRepo> = emptyList(),
+    val error: String? = null,
+    val activeDeviceCode: GitHubDeviceCode? = null,
+    val isPollingDeviceFlow: Boolean = false,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = GitNconnectRepository(application)
 
@@ -95,6 +107,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val aiState: StateFlow<AiStudioUiState> = _aiState.asStateFlow()
 
+    private val _githubState = MutableStateFlow(GitHubUiState())
+    val githubState: StateFlow<GitHubUiState> = _githubState.asStateFlow()
+
     private val _isCloningOrCreating = MutableStateFlow(false)
     val isCloningOrCreating: StateFlow<Boolean> = _isCloningOrCreating.asStateFlow()
 
@@ -105,10 +120,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
     private var aiStreamJob: Job? = null
+    private var deviceFlowJob: Job? = null
 
     init {
         viewModelScope.launch {
             repository.ensureDefaultsSeeded()
+            val s = repository.settings.first()
+            if (s.githubLogin.isNotBlank() && repository.hasGitHubSession()) {
+                refreshGitHubRepos()
+            }
         }
     }
 
@@ -123,7 +143,178 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!error.isNullOrBlank()) {
             emitMessage("OAuth error: $error")
         } else if (!code.isNullOrBlank()) {
-            emitMessage("OAuth callback received (${state ?: "gitnconnect://auth"}). Exchange PKCE code with your provider.")
+            emitMessage("OAuth callback received (${state ?: "gitnconnect://auth"}).")
+        }
+    }
+
+    fun dismissStartupWizard() {
+        viewModelScope.launch { repository.setStartupWizardCompleted(true) }
+    }
+
+    // --- GitHub Auth & Repo Management ---
+
+    fun signInWithGitHubToken(token: String) {
+        if (token.isBlank()) return
+        viewModelScope.launch {
+            _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.signInWithGitHubToken(token)
+                .onSuccess { user ->
+                    emitMessage("Signed in to GitHub as @${user.login}")
+                    refreshGitHubRepos()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "GitHub sign-in failed"
+                    _githubState.update { it.copy(isLoading = false, error = msg) }
+                    emitMessage(msg)
+                }
+        }
+    }
+
+    fun startGitHubDeviceFlow(clientId: String) {
+        if (clientId.isBlank()) {
+            emitMessage("Enter a GitHub OAuth App Client ID first")
+            return
+        }
+        deviceFlowJob?.cancel()
+        deviceFlowJob = viewModelScope.launch {
+            _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.requestGitHubDeviceCode(clientId)
+                .onSuccess { code ->
+                    _githubState.update {
+                        it.copy(
+                            isLoading = false,
+                            activeDeviceCode = code,
+                            isPollingDeviceFlow = true,
+                        )
+                    }
+                    val intervalMs = (code.intervalSeconds.coerceAtLeast(5)) * 1000L
+                    val deadline = System.currentTimeMillis() + code.expiresInSeconds * 1000L
+                    while (System.currentTimeMillis() < deadline) {
+                        delay(intervalMs)
+                        val poll = repository.pollGitHubDeviceToken(clientId, code.deviceCode)
+                        val token = poll.getOrNull()
+                        if (!token.isNullOrBlank()) {
+                            _githubState.update {
+                                it.copy(activeDeviceCode = null, isPollingDeviceFlow = false)
+                            }
+                            signInWithGitHubToken(token)
+                            return@launch
+                        }
+                        if (poll.isFailure) {
+                            _githubState.update {
+                                it.copy(
+                                    activeDeviceCode = null,
+                                    isPollingDeviceFlow = false,
+                                    error = poll.exceptionOrNull()?.message,
+                                )
+                            }
+                            return@launch
+                        }
+                    }
+                    _githubState.update {
+                        it.copy(activeDeviceCode = null, isPollingDeviceFlow = false, error = "Device code expired")
+                    }
+                }
+                .onFailure { err ->
+                    _githubState.update {
+                        it.copy(isLoading = false, error = err.message ?: "Device flow failed")
+                    }
+                }
+        }
+    }
+
+    fun cancelGitHubDeviceFlow() {
+        deviceFlowJob?.cancel()
+        _githubState.update { it.copy(activeDeviceCode = null, isPollingDeviceFlow = false) }
+    }
+
+    fun signOutGitHub() {
+        viewModelScope.launch {
+            repository.signOutGitHub()
+            _githubState.value = GitHubUiState()
+            emitMessage("Signed out of GitHub")
+        }
+    }
+
+    fun refreshGitHubRepos() {
+        viewModelScope.launch {
+            _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.fetchAllGitHubRepos()
+                .onSuccess { list ->
+                    _githubState.update { it.copy(isLoading = false, repos = list, error = null) }
+                }
+                .onFailure { err ->
+                    _githubState.update {
+                        it.copy(isLoading = false, error = err.message ?: "Failed to load GitHub repositories")
+                    }
+                }
+        }
+    }
+
+    fun createGitHubRepoAndClone(
+        name: String,
+        description: String,
+        isPrivate: Boolean,
+        linkedFolderUri: Uri?,
+        autoSync: Boolean,
+        onCreated: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _isCloningOrCreating.value = true
+            _cloneProgress.value = "Creating GitHub repository..."
+            repository.createGitHubRepository(name, description, isPrivate)
+                .onSuccess { ghRepo ->
+                    refreshGitHubRepos()
+                    cloneRemoteRepo(
+                        name = ghRepo.name,
+                        remoteUrl = ghRepo.cloneUrl,
+                        username = ghRepo.ownerLogin,
+                        token = "",
+                        autoSync = autoSync,
+                        intervalMinutes = 30,
+                        wifiOnly = true,
+                        syncSubmodules = false,
+                        linkedFolderUri = linkedFolderUri,
+                        autoCommitOnSync = true,
+                        onCreated = onCreated,
+                    )
+                }
+                .onFailure { err ->
+                    _isCloningOrCreating.value = false
+                    _cloneProgress.value = ""
+                    emitMessage(err.message ?: "Failed to create GitHub repository")
+                }
+        }
+    }
+
+    // --- Local Storage Folder Linking ---
+
+    fun resolveFolderName(uri: Uri): String = repository.folderBridge.resolveFolderDisplayName(uri)
+
+    fun linkLocalFolder(repoId: String, treeUri: Uri) {
+        viewModelScope.launch {
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Linking local folder...") }
+            runCatching { repository.linkLocalFolder(repoId, treeUri) }
+                .onSuccess { updated ->
+                    emitMessage("Linked folder '${updated.linkedFolderName}'")
+                    if (_workspace.value.repo?.id == repoId) {
+                        loadWorkspace(repoId)
+                    }
+                }
+                .onFailure { err ->
+                    _workspace.update { it.copy(isBusy = false, busyMessage = "") }
+                    emitMessage("Failed to link folder: ${err.message}")
+                }
+        }
+    }
+
+    fun unlinkLocalFolder(repoId: String) {
+        viewModelScope.launch {
+            repository.unlinkLocalFolder(repoId)
+            emitMessage("Unlinked phone storage folder")
+            if (_workspace.value.repo?.id == repoId) {
+                loadWorkspace(repoId)
+            }
         }
     }
 
@@ -138,6 +329,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        linkedFolderUri: Uri? = null,
+        autoCommitOnSync: Boolean = true,
         onCreated: (String) -> Unit,
     ) {
         viewModelScope.launch {
@@ -153,6 +346,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     autoSync = autoSync,
                     intervalMinutes = intervalMinutes,
                     wifiOnly = wifiOnly,
+                    linkedFolderUri = linkedFolderUri,
+                    autoCommitOnSync = autoCommitOnSync,
                 )
             }.onSuccess { entity ->
                 emitMessage("Created ${entity.name}")
@@ -174,11 +369,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         intervalMinutes: Int,
         wifiOnly: Boolean,
         syncSubmodules: Boolean,
+        linkedFolderUri: Uri? = null,
+        autoCommitOnSync: Boolean = true,
         onCreated: (String) -> Unit,
     ) {
         viewModelScope.launch {
             _isCloningOrCreating.value = true
-            _cloneProgress.value = "Connecting to remote..."
+            _cloneProgress.value = "Cloning from remote..."
             runCatching {
                 repository.cloneRemoteRepository(
                     name = name,
@@ -189,6 +386,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     intervalMinutes = intervalMinutes,
                     wifiOnly = wifiOnly,
                     syncSubmodules = syncSubmodules,
+                    linkedFolderUri = linkedFolderUri,
+                    autoCommitOnSync = autoCommitOnSync,
                     onProgress = { step -> _cloneProgress.value = step },
                 )
             }.onSuccess { entity ->
@@ -214,7 +413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncAllNow() {
         repository.triggerImmediateSyncAll()
-        emitMessage("Background sync queued for repositories")
+        emitMessage("Two-way sync queued for repositories")
     }
 
     fun deleteRepo(repoId: String, onDeleted: () -> Unit = {}) {
@@ -223,7 +422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (_workspace.value.repo?.id == repoId) {
                 _workspace.value = RepoWorkspaceUiState()
             }
-            emitMessage("Repository deleted from device")
+            emitMessage("Repository removed from GitNconnect")
             onDeleted()
         }
     }
@@ -507,6 +706,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        autoCommitOnSync: Boolean,
         remoteUrl: String,
         username: String,
         newToken: String?,
@@ -518,6 +718,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoSync = autoSync,
                 intervalMinutes = intervalMinutes,
                 wifiOnly = wifiOnly,
+                autoCommitOnSync = autoCommitOnSync,
                 remoteUrl = remoteUrl,
                 username = username,
                 newToken = newToken,

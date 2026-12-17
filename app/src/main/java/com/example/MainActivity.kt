@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -27,7 +29,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -42,13 +46,16 @@ import androidx.navigation.toRoute
 import com.example.data.local.ThemeMode
 import com.example.ui.MainViewModel
 import com.example.ui.navigation.AiStudioRoute
+import com.example.ui.navigation.GitHubRoute
 import com.example.ui.navigation.RepoWorkspaceRoute
 import com.example.ui.navigation.RepositoriesRoute
 import com.example.ui.navigation.SettingsRoute
 import com.example.ui.screens.AiStudioScreen
+import com.example.ui.screens.GitHubScreen
 import com.example.ui.screens.RepoWorkspaceScreen
 import com.example.ui.screens.RepositoriesScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StartupConnectSheet
 import com.example.ui.theme.GitNconnectTheme
 
 class MainActivity : ComponentActivity() {
@@ -94,8 +101,13 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+    val githubState by viewModel.githubState.collectAsStateWithLifecycle()
     val isCloning by viewModel.isCloningOrCreating.collectAsStateWithLifecycle()
     val cloneProgress by viewModel.cloneProgress.collectAsStateWithLifecycle()
+
+    var manualStartupOpen by remember { mutableStateOf(false) }
+    val showStartupWizard = manualStartupOpen ||
+        (!settings.hasCompletedStartupWizard && repositories.isEmpty())
 
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
@@ -113,6 +125,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
             if (showBottomBar) {
                 NavigationBar {
                     val isRepos = destination?.hasRoute<RepositoriesRoute>() == true
+                    val isGitHub = destination?.hasRoute<GitHubRoute>() == true
                     val isAi = destination?.hasRoute<AiStudioRoute>() == true
                     val isSettings = destination?.hasRoute<SettingsRoute>() == true
 
@@ -133,6 +146,25 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                         },
                         label = { Text(stringResource(R.string.nav_repositories)) },
                         modifier = Modifier.testTag("nav_repositories"),
+                    )
+
+                    NavigationBarItem(
+                        selected = isGitHub,
+                        onClick = {
+                            navController.navigate(GitHubRoute) {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = if (isGitHub) Icons.Rounded.Cloud else Icons.Outlined.Cloud,
+                                contentDescription = stringResource(R.string.nav_github),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_github)) },
+                        modifier = Modifier.testTag("nav_github"),
                     )
 
                     NavigationBarItem(
@@ -189,13 +221,16 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     syncLogs = syncLogs,
                     isBusy = isCloning,
                     busyMessage = cloneProgress,
+                    resolveFolderName = viewModel::resolveFolderName,
                     onOpenRepo = { repoId ->
                         navController.navigate(RepoWorkspaceRoute(repoId))
                     },
                     onSyncRepo = viewModel::syncRepoNow,
                     onSyncAll = viewModel::syncAllNow,
+                    onLinkFolderToRepo = viewModel::linkLocalFolder,
+                    onOpenStartupConnect = { manualStartupOpen = true },
                     onDeleteRepo = { id -> viewModel.deleteRepo(id) },
-                    onCloneRepo = { name, url, user, token, autoSync, interval, wifiOnly, submodules ->
+                    onCloneRepo = { name, url, user, token, autoSync, interval, wifiOnly, submodules, folderUri ->
                         viewModel.cloneRemoteRepo(
                             name = name,
                             remoteUrl = url,
@@ -205,12 +240,13 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                             intervalMinutes = interval,
                             wifiOnly = wifiOnly,
                             syncSubmodules = submodules,
+                            linkedFolderUri = folderUri,
                             onCreated = { createdId ->
                                 navController.navigate(RepoWorkspaceRoute(createdId))
                             },
                         )
                     },
-                    onInitLocalRepo = { name, branch, url, user, token, autoSync, interval, wifiOnly ->
+                    onInitLocalRepo = { name, branch, url, user, token, autoSync, interval, wifiOnly, folderUri ->
                         viewModel.initLocalRepo(
                             name = name,
                             defaultBranch = branch,
@@ -220,10 +256,57 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                             autoSync = autoSync,
                             intervalMinutes = interval,
                             wifiOnly = wifiOnly,
+                            linkedFolderUri = folderUri,
                             onCreated = { createdId ->
                                 navController.navigate(RepoWorkspaceRoute(createdId))
                             },
                         )
+                    },
+                )
+            }
+
+            composable<GitHubRoute> {
+                GitHubScreen(
+                    settings = settings,
+                    githubState = githubState,
+                    localRepositories = repositories,
+                    resolveFolderName = viewModel::resolveFolderName,
+                    onSignInToken = viewModel::signInWithGitHubToken,
+                    onStartDeviceFlow = viewModel::startGitHubDeviceFlow,
+                    onCancelDeviceFlow = viewModel::cancelGitHubDeviceFlow,
+                    onSignOut = viewModel::signOutGitHub,
+                    onRefreshRepos = viewModel::refreshGitHubRepos,
+                    onCloneGitHubRepo = { ghRepo, folderUri, autoSync ->
+                        viewModel.cloneRemoteRepo(
+                            name = ghRepo.name,
+                            remoteUrl = ghRepo.cloneUrl,
+                            username = ghRepo.ownerLogin,
+                            token = "",
+                            autoSync = autoSync,
+                            intervalMinutes = 30,
+                            wifiOnly = true,
+                            syncSubmodules = false,
+                            linkedFolderUri = folderUri,
+                            autoCommitOnSync = true,
+                            onCreated = { createdId ->
+                                navController.navigate(RepoWorkspaceRoute(createdId))
+                            },
+                        )
+                    },
+                    onCreateGitHubRepo = { name, desc, isPriv, folderUri, autoSync ->
+                        viewModel.createGitHubRepoAndClone(
+                            name = name,
+                            description = desc,
+                            isPrivate = isPriv,
+                            linkedFolderUri = folderUri,
+                            autoSync = autoSync,
+                            onCreated = { createdId ->
+                                navController.navigate(RepoWorkspaceRoute(createdId))
+                            },
+                        )
+                    },
+                    onOpenConnectedRepo = { repoId ->
+                        navController.navigate(RepoWorkspaceRoute(repoId))
                     },
                 )
             }
@@ -238,6 +321,8 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onSyncNow = viewModel::syncRepoNow,
                     onPull = viewModel::pullCurrentRepo,
                     onPush = viewModel::pushCurrentRepo,
+                    onLinkFolder = viewModel::linkLocalFolder,
+                    onUnlinkFolder = viewModel::unlinkLocalFolder,
                     onStageFile = viewModel::stageFile,
                     onStageAll = viewModel::stageAll,
                     onUnstageFile = viewModel::unstageFile,
@@ -301,5 +386,58 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                 )
             }
         }
+    }
+
+    if (showStartupWizard) {
+        StartupConnectSheet(
+            settings = settings,
+            githubState = githubState,
+            resolveFolderName = viewModel::resolveFolderName,
+            onSignInToken = viewModel::signInWithGitHubToken,
+            onStartDeviceFlow = viewModel::startGitHubDeviceFlow,
+            onCancelDeviceFlow = viewModel::cancelGitHubDeviceFlow,
+            onSelectFolderAndConnectGitHubRepo = { ghRepo, folderUri, autoSync ->
+                manualStartupOpen = false
+                viewModel.dismissStartupWizard()
+                viewModel.cloneRemoteRepo(
+                    name = ghRepo.name,
+                    remoteUrl = ghRepo.cloneUrl,
+                    username = ghRepo.ownerLogin,
+                    token = "",
+                    autoSync = autoSync,
+                    intervalMinutes = 30,
+                    wifiOnly = true,
+                    syncSubmodules = false,
+                    linkedFolderUri = folderUri,
+                    autoCommitOnSync = true,
+                    onCreated = { createdId ->
+                        navController.navigate(RepoWorkspaceRoute(createdId))
+                    },
+                )
+            },
+            onCreateLocalRepoWithFolder = { repoName, folderUri, autoSync ->
+                manualStartupOpen = false
+                viewModel.dismissStartupWizard()
+                viewModel.initLocalRepo(
+                    name = repoName,
+                    defaultBranch = "main",
+                    remoteUrl = "",
+                    username = "",
+                    token = "",
+                    autoSync = autoSync,
+                    intervalMinutes = 30,
+                    wifiOnly = true,
+                    linkedFolderUri = folderUri,
+                    autoCommitOnSync = true,
+                    onCreated = { createdId ->
+                        navController.navigate(RepoWorkspaceRoute(createdId))
+                    },
+                )
+            },
+            onDismiss = {
+                manualStartupOpen = false
+                viewModel.dismissStartupWizard()
+            },
+        )
     }
 }

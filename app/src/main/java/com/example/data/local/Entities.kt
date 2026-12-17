@@ -45,7 +45,11 @@ data class RepositoryEntity(
     val lastSyncedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val hasLfsFilter: Boolean = false,
-    val hasCryptFilter: Boolean = false
+    val hasCryptFilter: Boolean = false,
+    val linkedFolderUri: String = "",
+    val linkedFolderName: String = "",
+    val autoCommitOnSync: Boolean = true,
+    val lastFolderSyncAt: Long = 0L
 )
 
 @Entity(tableName = "sync_logs")

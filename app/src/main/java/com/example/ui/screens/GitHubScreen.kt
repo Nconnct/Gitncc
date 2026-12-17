@@ -1,0 +1,648 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.data.local.RepositoryEntity
+import com.example.data.local.UserSettings
+import com.example.github.GitHubRepo
+import com.example.ui.GitHubUiState
+import com.example.ui.theme.MonoTextStyle
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GitHubScreen(
+    settings: UserSettings,
+    githubState: GitHubUiState,
+    localRepositories: List<RepositoryEntity>,
+    resolveFolderName: (Uri) -> String,
+    onSignInToken: (String) -> Unit,
+    onStartDeviceFlow: (String) -> Unit,
+    onCancelDeviceFlow: () -> Unit,
+    onSignOut: () -> Unit,
+    onRefreshRepos: () -> Unit,
+    onCloneGitHubRepo: (
+        repo: GitHubRepo,
+        linkedFolderUri: Uri?,
+        autoSync: Boolean,
+    ) -> Unit,
+    onCreateGitHubRepo: (
+        name: String,
+        description: String,
+        isPrivate: Boolean,
+        linkedFolderUri: Uri?,
+        autoSync: Boolean,
+    ) -> Unit,
+    onOpenConnectedRepo: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isSignedIn = settings.githubLogin.isNotBlank()
+    var searchQuery by remember { mutableStateOf("") }
+    var filterMode by remember { mutableStateOf("ALL") }
+    var repoToClone by remember { mutableStateOf<GitHubRepo?>(null) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+
+    val connectedByUrl = remember(localRepositories) {
+        localRepositories.associateBy { it.remoteUrl.removeSuffix(".git").lowercase() }
+    }
+
+    val filteredRepos = remember(githubState.repos, searchQuery, filterMode, connectedByUrl) {
+        githubState.repos.filter { repo ->
+            val matchesQuery = searchQuery.isBlank() ||
+                repo.fullName.contains(searchQuery, ignoreCase = true) ||
+                repo.description.contains(searchQuery, ignoreCase = true)
+            val isConnected = connectedByUrl.containsKey(repo.cloneUrl.removeSuffix(".git").lowercase())
+            val matchesFilter = when (filterMode) {
+                "PRIVATE" -> repo.isPrivate
+                "CONNECTED" -> isConnected
+                else -> true
+            }
+            matchesQuery && matchesFilter
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("GitHub", style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            text = if (isSignedIn) "@${settings.githubLogin} • ${githubState.repos.size} repos" else "Connect your GitHub account",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                actions = {
+                    if (isSignedIn) {
+                        IconButton(onClick = { showCreateDialog = true }) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Create GitHub repository")
+                        }
+                        IconButton(onClick = onRefreshRepos) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh GitHub repositories")
+                        }
+                        IconButton(onClick = onSignOut) {
+                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "Sign out of GitHub")
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 720.dp)
+                    .padding(horizontal = 16.dp),
+            ) {
+                AnimatedVisibility(visible = githubState.isLoading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    )
+                }
+
+                if (!isSignedIn) {
+                    GitHubSignInCard(
+                        savedClientId = settings.githubOAuthClientId,
+                        githubState = githubState,
+                        onSignInToken = onSignInToken,
+                        onStartDeviceFlow = onStartDeviceFlow,
+                        onCancelDeviceFlow = onCancelDeviceFlow,
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search all your GitHub repositories...") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 10.dp),
+                    ) {
+                        listOf("ALL" to "All (${githubState.repos.size})", "PRIVATE" to "Private", "CONNECTED" to "Connected").forEach { (key, label) ->
+                            FilterChip(
+                                selected = filterMode == key,
+                                onClick = { filterMode = key },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    githubState.error?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+
+                    LazyColumn(
+                        contentPadding = PaddingValues(bottom = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        items(filteredRepos, key = { it.id }) { ghRepo ->
+                            val localRepo = connectedByUrl[ghRepo.cloneUrl.removeSuffix(".git").lowercase()]
+                            GitHubRepoCard(
+                                repo = ghRepo,
+                                localRepo = localRepo,
+                                onCloneAndLink = { repoToClone = ghRepo },
+                                onOpenLocal = { localRepo?.let { onOpenConnectedRepo(it.id) } },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    repoToClone?.let { target ->
+        CloneAndLinkFolderSheet(
+            repoName = target.name,
+            remoteUrl = target.cloneUrl,
+            resolveFolderName = resolveFolderName,
+            onDismiss = { repoToClone = null },
+            onConfirm = { folderUri, autoSync ->
+                val chosen = target
+                repoToClone = null
+                onCloneGitHubRepo(chosen, folderUri, autoSync)
+            },
+        )
+    }
+
+    if (showCreateDialog) {
+        CreateGitHubRepoDialog(
+            resolveFolderName = resolveFolderName,
+            onDismiss = { showCreateDialog = false },
+            onCreate = { name, desc, isPriv, folderUri, autoSync ->
+                showCreateDialog = false
+                onCreateGitHubRepo(name, desc, isPriv, folderUri, autoSync)
+            },
+        )
+    }
+}
+
+@Composable
+fun GitHubSignInCard(
+    savedClientId: String,
+    githubState: GitHubUiState,
+    onSignInToken: (String) -> Unit,
+    onStartDeviceFlow: (String) -> Unit,
+    onCancelDeviceFlow: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var tokenInput by remember { mutableStateOf("") }
+    var clientIdInput by remember(savedClientId) { mutableStateOf(savedClientId) }
+    var showDeviceFlow by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(20.dp),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Sign in to GitHub", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Connect your GitHub account to browse all your public & private repositories, create new repos, and auto-sync them with any local storage folder on your phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        val url = "https://github.com/settings/tokens/new?description=GitNconnect+Android&scopes=repo,read:user,user:email"
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("1. Open GitHub & Generate Token")
+                }
+
+                OutlinedTextField(
+                    value = tokenInput,
+                    onValueChange = { tokenInput = it },
+                    label = { Text("2. Paste GitHub Token (ghp_... / github_pat_...)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("github_token_input"),
+                )
+
+                Button(
+                    onClick = { onSignInToken(tokenInput) },
+                    enabled = tokenInput.isNotBlank() && !githubState.isLoading,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("github_signin_button"),
+                ) {
+                    Text("Sign In & Load All Repos")
+                }
+
+                TextButton(
+                    onClick = { showDeviceFlow = !showDeviceFlow },
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text(if (showDeviceFlow) "Hide OAuth Device Flow" else "Use GitHub OAuth Device Flow instead")
+                }
+
+                AnimatedVisibility(visible = showDeviceFlow) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = clientIdInput,
+                            onValueChange = { clientIdInput = it },
+                            label = { Text("GitHub OAuth App Client ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        val activeCode = githubState.activeDeviceCode
+                        if (activeCode != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Enter this code on GitHub:", style = MaterialTheme.typography.labelMedium)
+                                    Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                clipboard.setText(AnnotatedString(activeCode.userCode))
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(activeCode.verificationUri)),
+                                                )
+                                            },
+                                        ) { Text("Copy & Open GitHub") }
+                                        TextButton(onClick = onCancelDeviceFlow) { Text("Cancel") }
+                                    }
+                                }
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onStartDeviceFlow(clientIdInput) },
+                                enabled = clientIdInput.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Start Device Code Login")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GitHubRepoCard(
+    repo: GitHubRepo,
+    localRepo: RepositoryEntity?,
+    onCloneAndLink: () -> Unit,
+    onOpenLocal: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = if (repo.isPrivate) Icons.Rounded.Lock else Icons.Rounded.Public,
+                        contentDescription = if (repo.isPrivate) "Private" else "Public",
+                        tint = if (repo.isPrivate) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = repo.fullName,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (repo.stargazersCount > 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.tertiary)
+                        Text("${repo.stargazersCount}", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
+            if (repo.description.isNotBlank()) {
+                Text(
+                    text = repo.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(repo.defaultBranch, style = MonoTextStyle, color = MaterialTheme.colorScheme.secondary)
+                    if (repo.language.isNotBlank()) {
+                        Text("• ${repo.language}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (localRepo != null) {
+                    FilledTonalButton(onClick = onOpenLocal) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (localRepo.linkedFolderName.isNotBlank()) "Folder: ${localRepo.linkedFolderName}" else "Open Local")
+                    }
+                } else {
+                    Button(onClick = onCloneAndLink) {
+                        Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clone & Link")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CloneAndLinkFolderSheet(
+    repoName: String,
+    remoteUrl: String,
+    resolveFolderName: (Uri) -> String,
+    onDismiss: () -> Unit,
+    onConfirm: (linkedFolderUri: Uri?, autoSync: Boolean) -> Unit,
+) {
+    var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedFolderName by remember { mutableStateOf("") }
+    var autoSync by remember { mutableStateOf(true) }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri ->
+            if (uri != null) {
+                selectedFolderUri = uri
+                selectedFolderName = resolveFolderName(uri)
+            }
+        },
+    )
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Clone $repoName", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                remoteUrl,
+                style = MonoTextStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Local Storage Folder (Recommended)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Pick a folder on your phone storage. Any edits you make there will mirror into this repository and push on sync.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = { folderPicker.launch(null) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (selectedFolderName.isNotBlank()) "Folder: $selectedFolderName"
+                            else "Select Local Storage Folder",
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Enable background auto-sync (30m)", style = MaterialTheme.typography.bodyMedium)
+                Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+            }
+
+            Button(
+                onClick = { onConfirm(selectedFolderUri, autoSync) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+            ) {
+                Text(if (selectedFolderUri != null) "Clone & Link Folder" else "Clone to App Workspace")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateGitHubRepoDialog(
+    resolveFolderName: (Uri) -> String,
+    onDismiss: () -> Unit,
+    onCreate: (String, String, Boolean, Uri?, Boolean) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var isPrivate by remember { mutableStateOf(true) }
+    var autoSync by remember { mutableStateOf(true) }
+    var folderUri by remember { mutableStateOf<Uri?>(null) }
+    var folderName by remember { mutableStateOf("") }
+
+    val picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri ->
+            if (uri != null) {
+                folderUri = uri
+                folderName = resolveFolderName(uri)
+            }
+        },
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create GitHub Repository") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Repository name") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Private repository")
+                    Switch(checked = isPrivate, onCheckedChange = { isPrivate = it })
+                }
+                OutlinedButton(
+                    onClick = { picker.launch(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (folderName.isNotBlank()) "Folder: $folderName" else "Select Local Folder (optional)")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Auto-sync every 30m")
+                    Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onCreate(name, description, isPrivate, folderUri, autoSync) },
+                enabled = name.isNotBlank(),
+            ) { Text("Create & Clone") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

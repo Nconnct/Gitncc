@@ -81,6 +81,9 @@ class GitNconnectUnitTest {
                 localPath = "/tmp/repo-$idx",
                 credentialRef = "secret_ref_$idx",
                 autoSyncEnabled = idx % 2 == 0,
+                linkedFolderUri = if (idx == 1) "content://com.android.externalstorage.documents/tree/primary%3ANotes" else "",
+                linkedFolderName = if (idx == 1) "Notes" else "",
+                autoCommitOnSync = true,
             )
         }
         val providers = listOf(
@@ -103,6 +106,8 @@ class GitNconnectUnitTest {
         assertEquals(5, parsed.repositories.size)
         assertEquals(1, parsed.aiProviders.size)
         assertEquals("Project 5", parsed.repositories.last().name)
+        assertEquals("Notes", parsed.repositories.first().linkedFolderName)
+        assertTrue(parsed.repositories.first().autoCommitOnSync)
     }
 
     @Test

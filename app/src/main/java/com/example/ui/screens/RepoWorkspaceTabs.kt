@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -28,10 +31,12 @@ import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -69,7 +74,10 @@ import com.example.ui.theme.MonoTextStyle
 
 @Composable
 fun WorkspaceChangesTab(
+    repo: RepositoryEntity,
     state: RepoWorkspaceUiState,
+    onLinkFolder: (Uri) -> Unit,
+    onSyncNow: () -> Unit,
     onStageFile: (String) -> Unit,
     onStageAll: () -> Unit,
     onUnstageFile: (String) -> Unit,
@@ -80,12 +88,76 @@ fun WorkspaceChangesTab(
     onClearDiff: () -> Unit,
 ) {
     val status = state.status
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri -> uri?.let(onLinkFolder) },
+    )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item {
+            Surface(
+                color = if (repo.linkedFolderUri.isNotBlank()) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer
+                },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Column {
+                            Text(
+                                text = if (repo.linkedFolderName.isNotBlank()) {
+                                    "Linked Folder: ${repo.linkedFolderName}"
+                                } else {
+                                    "No phone folder linked"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                text = if (repo.linkedFolderName.isNotBlank()) {
+                                    "Edits in this phone folder mirror into the repo on sync."
+                                } else {
+                                    "Connect a local storage folder to sync edits automatically."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (repo.linkedFolderName.isNotBlank()) {
+                        FilledTonalButton(onClick = onSyncNow) {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Sync")
+                        }
+                    } else {
+                        OutlinedButton(onClick = { folderPicker.launch(null) }) {
+                            Text("Link")
+                        }
+                    }
+                }
+            }
+        }
+
         if (status != null && (status.hasLfsFilter || status.hasCryptFilter)) {
             item {
                 Surface(
@@ -220,7 +292,7 @@ fun WorkspaceChangesTab(
                         Spacer(Modifier.height(8.dp))
                         Text("Working tree clean", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Edit files in the Files tab to see live status and diffs here.",
+                            "Edit files in your linked phone folder or the Files tab to see live status and diffs here.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -538,6 +610,8 @@ fun WorkspaceFilesTab(
 fun WorkspaceHistoryAndConfigTab(
     repo: RepositoryEntity,
     state: RepoWorkspaceUiState,
+    onLinkFolder: (Uri) -> Unit,
+    onUnlinkFolder: () -> Unit,
     onInspectCommitDiff: (String) -> Unit,
     onCreateBranch: (String) -> Unit,
     onCheckoutBranch: (String) -> Unit,
@@ -545,6 +619,7 @@ fun WorkspaceHistoryAndConfigTab(
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        autoCommitOnSync: Boolean,
         remoteUrl: String,
         username: String,
         newToken: String?,
@@ -554,9 +629,15 @@ fun WorkspaceHistoryAndConfigTab(
     var autoSync by remember(repo.id, repo.autoSyncEnabled) { mutableStateOf(repo.autoSyncEnabled) }
     var intervalMinutes by remember(repo.id, repo.syncIntervalMinutes) { mutableIntStateOf(repo.syncIntervalMinutes) }
     var wifiOnly by remember(repo.id, repo.wifiOnly) { mutableStateOf(repo.wifiOnly) }
+    var autoCommitOnSync by remember(repo.id, repo.autoCommitOnSync) { mutableStateOf(repo.autoCommitOnSync) }
     var remoteUrl by remember(repo.id, repo.remoteUrl) { mutableStateOf(repo.remoteUrl) }
     var username by remember(repo.id, repo.username) { mutableStateOf(repo.username) }
     var newToken by remember { mutableStateOf("") }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri -> uri?.let(onLinkFolder) },
+    )
 
     Column(
         modifier = Modifier
@@ -565,6 +646,40 @@ fun WorkspaceHistoryAndConfigTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        // Local Storage Folder Link Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(18.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Local Storage Folder Sync", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = if (repo.linkedFolderName.isNotBlank()) {
+                        "Connected to phone folder '${repo.linkedFolderName}'. Any edits in that folder are mirrored, auto-committed, and pushed on sync."
+                    } else {
+                        "No external phone folder linked yet."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { folderPicker.launch(null) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (repo.linkedFolderName.isNotBlank()) "Change Folder" else "Select Folder")
+                    }
+                    if (repo.linkedFolderName.isNotBlank()) {
+                        OutlinedButton(onClick = onUnlinkFolder) {
+                            Text("Unlink")
+                        }
+                    }
+                }
+            }
+        }
+
         // Branch management
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -710,6 +825,14 @@ fun WorkspaceHistoryAndConfigTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Text("Auto-commit folder changes on sync", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = autoCommitOnSync, onCheckedChange = { autoCommitOnSync = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text("Background auto-sync", style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = autoSync, onCheckedChange = { autoSync = it })
                 }
@@ -741,6 +864,7 @@ fun WorkspaceHistoryAndConfigTab(
                             autoSync,
                             intervalMinutes,
                             wifiOnly,
+                            autoCommitOnSync,
                             remoteUrl,
                             username,
                             newToken.takeIf { it.isNotBlank() },

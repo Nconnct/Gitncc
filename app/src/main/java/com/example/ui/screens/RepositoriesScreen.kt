@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
@@ -84,9 +88,12 @@ fun RepositoriesScreen(
     syncLogs: List<SyncLogEntity>,
     isBusy: Boolean,
     busyMessage: String,
+    resolveFolderName: (Uri) -> String,
     onOpenRepo: (String) -> Unit,
     onSyncRepo: (String) -> Unit,
     onSyncAll: () -> Unit,
+    onLinkFolderToRepo: (String, Uri) -> Unit,
+    onOpenStartupConnect: () -> Unit,
     onDeleteRepo: (String) -> Unit,
     onCloneRepo: (
         name: String,
@@ -97,6 +104,7 @@ fun RepositoriesScreen(
         intervalMinutes: Int,
         wifiOnly: Boolean,
         submodules: Boolean,
+        linkedFolderUri: Uri?,
     ) -> Unit,
     onInitLocalRepo: (
         name: String,
@@ -107,6 +115,7 @@ fun RepositoriesScreen(
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        linkedFolderUri: Uri?,
     ) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -114,13 +123,26 @@ fun RepositoriesScreen(
     var showAddSheet by remember { mutableStateOf(false) }
     var showLogsSheet by remember { mutableStateOf(false) }
     var repoToDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
+    var folderTargetRepoId by remember { mutableStateOf<String?>(null) }
+
+    val cardFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri ->
+            val targetId = folderTargetRepoId
+            folderTargetRepoId = null
+            if (uri != null && targetId != null) {
+                onLinkFolderToRepo(targetId, uri)
+            }
+        },
+    )
 
     val filtered = remember(repositories, searchQuery) {
         if (searchQuery.isBlank()) repositories
         else repositories.filter {
             it.name.contains(searchQuery, ignoreCase = true) ||
                 it.remoteUrl.contains(searchQuery, ignoreCase = true) ||
-                it.currentBranch.contains(searchQuery, ignoreCase = true)
+                it.currentBranch.contains(searchQuery, ignoreCase = true) ||
+                it.linkedFolderName.contains(searchQuery, ignoreCase = true)
         }
     }
 
@@ -135,7 +157,7 @@ fun RepositoriesScreen(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = "${repositories.size} local repository container(s) • Free & Ad-Free",
+                            text = "${repositories.size} repository container(s) • Free & Ad-Free",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -227,7 +249,7 @@ fun RepositoriesScreen(
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search repositories, remotes, or branches...") },
+                        placeholder = { Text("Search repos, folders, or branches...") },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Search,
@@ -245,6 +267,7 @@ fun RepositoriesScreen(
 
                 if (repositories.isEmpty()) {
                     EmptyRepositoriesState(
+                        onStartupWizardClick = onOpenStartupConnect,
                         onAddClick = { showAddSheet = true },
                         modifier = Modifier.weight(1f),
                     )
@@ -259,6 +282,10 @@ fun RepositoriesScreen(
                                 repo = repo,
                                 onOpen = { onOpenRepo(repo.id) },
                                 onSync = { onSyncRepo(repo.id) },
+                                onLinkFolder = {
+                                    folderTargetRepoId = repo.id
+                                    cardFolderPicker.launch(null)
+                                },
                                 onDelete = { repoToDelete = repo },
                             )
                         }
@@ -270,14 +297,15 @@ fun RepositoriesScreen(
 
     if (showAddSheet) {
         AddRepositorySheet(
+            resolveFolderName = resolveFolderName,
             onDismiss = { showAddSheet = false },
-            onClone = { name, url, user, token, autoSync, interval, wifiOnly, submodules ->
+            onClone = { name, url, user, token, autoSync, interval, wifiOnly, submodules, folderUri ->
                 showAddSheet = false
-                onCloneRepo(name, url, user, token, autoSync, interval, wifiOnly, submodules)
+                onCloneRepo(name, url, user, token, autoSync, interval, wifiOnly, submodules, folderUri)
             },
-            onInitLocal = { name, branch, url, user, token, autoSync, interval, wifiOnly ->
+            onInitLocal = { name, branch, url, user, token, autoSync, interval, wifiOnly, folderUri ->
                 showAddSheet = false
-                onInitLocalRepo(name, branch, url, user, token, autoSync, interval, wifiOnly)
+                onInitLocalRepo(name, branch, url, user, token, autoSync, interval, wifiOnly, folderUri)
             },
         )
     }
@@ -294,7 +322,7 @@ fun RepositoriesScreen(
             onDismissRequest = { repoToDelete = null },
             title = { Text("Remove ${target.name}?") },
             text = {
-                Text("This deletes the local working copy and credentials stored on this device. Your remote repository is untouched.")
+                Text("This deletes the app's Git clone and credentials. Your GitHub remote and any external phone folder files remain intact.")
             },
             confirmButton = {
                 TextButton(
@@ -317,6 +345,7 @@ fun RepositoriesScreen(
 
 @Composable
 private fun EmptyRepositoriesState(
+    onStartupWizardClick: () -> Unit,
     onAddClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -361,17 +390,29 @@ private fun EmptyRepositoriesState(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp),
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
         Button(
-            onClick = onAddClick,
+            onClick = onStartupWizardClick,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
+                .testTag("empty_connect_folder_button"),
+        ) {
+            Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Connect GitHub & Local Folder")
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onAddClick,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
                 .testTag("empty_add_repo_button"),
         ) {
             Icon(Icons.Rounded.Add, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Clone or Create Repository")
+            Text("Manual Clone / Local Init")
         }
     }
 }
@@ -381,6 +422,7 @@ private fun RepositoryCard(
     repo: RepositoryEntity,
     onOpen: () -> Unit,
     onSync: () -> Unit,
+    onLinkFolder: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Card(
@@ -438,7 +480,7 @@ private fun RepositoryCard(
                 SyncStatusBadge(statusName = repo.lastSyncStatus)
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -446,6 +488,32 @@ private fun RepositoryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 BranchPill(branchName = repo.currentBranch)
+                if (repo.linkedFolderName.isNotBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = repo.linkedFolderName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
                 if (repo.autoSyncEnabled) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -463,7 +531,7 @@ private fun RepositoryCard(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "Every ${repo.syncIntervalMinutes}m",
+                                text = "${repo.syncIntervalMinutes}m",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -506,7 +574,14 @@ private fun RepositoryCard(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.width(4.dp))
+                OutlinedButton(
+                    onClick = onLinkFolder,
+                    modifier = Modifier.padding(end = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (repo.linkedFolderName.isNotBlank()) "Folder" else "Link Folder")
+                }
                 FilledTonalButton(
                     onClick = onSync,
                     modifier = Modifier.testTag("sync_repo_${repo.id}"),
@@ -527,6 +602,7 @@ private fun RepositoryCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddRepositorySheet(
+    resolveFolderName: (Uri) -> String,
     onDismiss: () -> Unit,
     onClone: (
         name: String,
@@ -537,6 +613,7 @@ private fun AddRepositorySheet(
         intervalMinutes: Int,
         wifiOnly: Boolean,
         submodules: Boolean,
+        linkedFolderUri: Uri?,
     ) -> Unit,
     onInitLocal: (
         name: String,
@@ -547,6 +624,7 @@ private fun AddRepositorySheet(
         autoSync: Boolean,
         intervalMinutes: Int,
         wifiOnly: Boolean,
+        linkedFolderUri: Uri?,
     ) -> Unit,
 ) {
     var isCloneMode by remember { mutableStateOf(true) }
@@ -555,10 +633,22 @@ private fun AddRepositorySheet(
     var defaultBranch by remember { mutableStateOf("main") }
     var username by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
-    var autoSync by remember { mutableStateOf(false) }
+    var autoSync by remember { mutableStateOf(true) }
     var intervalMinutes by remember { mutableIntStateOf(30) }
     var wifiOnly by remember { mutableStateOf(true) }
     var syncSubmodules by remember { mutableStateOf(false) }
+    var linkedFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var linkedFolderName by remember { mutableStateOf("") }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri ->
+            if (uri != null) {
+                linkedFolderUri = uri
+                linkedFolderName = resolveFolderName(uri)
+            }
+        },
+    )
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -633,6 +723,18 @@ private fun AddRepositorySheet(
                     .testTag("sheet_remote_url_input"),
             )
 
+            OutlinedButton(
+                onClick = { folderPicker.launch(null) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (linkedFolderName.isNotBlank()) "Linked Folder: $linkedFolderName"
+                    else "Select Local Storage Folder (optional)",
+                )
+            }
+
             if (!isCloneMode) {
                 OutlinedTextField(
                     value = defaultBranch,
@@ -647,14 +749,14 @@ private fun AddRepositorySheet(
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it },
-                    label = { Text("Username (if private)") },
+                    label = { Text("Username (if needed)") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
                 OutlinedTextField(
                     value = token,
                     onValueChange = { token = it },
-                    label = { Text("PAT / Token") },
+                    label = { Text("PAT (or GitHub login)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -669,7 +771,7 @@ private fun AddRepositorySheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Background auto-sync", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Scheduled via WorkManager (no Accessibility permission needed)",
+                        "Auto-syncs linked phone folder ↔ GitHub via WorkManager",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -725,9 +827,29 @@ private fun AddRepositorySheet(
             Button(
                 onClick = {
                     if (isCloneMode) {
-                        onClone(name, remoteUrl, username, token, autoSync, intervalMinutes, wifiOnly, syncSubmodules)
+                        onClone(
+                            name,
+                            remoteUrl,
+                            username,
+                            token,
+                            autoSync,
+                            intervalMinutes,
+                            wifiOnly,
+                            syncSubmodules,
+                            linkedFolderUri,
+                        )
                     } else {
-                        onInitLocal(name, defaultBranch, remoteUrl, username, token, autoSync, intervalMinutes, wifiOnly)
+                        onInitLocal(
+                            name,
+                            defaultBranch,
+                            remoteUrl,
+                            username,
+                            token,
+                            autoSync,
+                            intervalMinutes,
+                            wifiOnly,
+                            linkedFolderUri,
+                        )
                     }
                 },
                 enabled = if (isCloneMode) remoteUrl.isNotBlank() else name.isNotBlank(),

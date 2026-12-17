@@ -16,6 +16,9 @@ data class BackupRepositoryDto(
     val syncIntervalMinutes: Int,
     val wifiOnly: Boolean,
     val syncSubmodules: Boolean,
+    val linkedFolderUri: String = "",
+    val linkedFolderName: String = "",
+    val autoCommitOnSync: Boolean = true,
 )
 
 @Serializable
@@ -66,6 +69,9 @@ object ConfigBackupManager {
                     syncIntervalMinutes = it.syncIntervalMinutes,
                     wifiOnly = it.wifiOnly,
                     syncSubmodules = it.syncSubmodules,
+                    linkedFolderUri = it.linkedFolderUri,
+                    linkedFolderName = it.linkedFolderName,
+                    autoCommitOnSync = it.autoCommitOnSync,
                 )
             },
             aiProviders = providers.filter { !it.isBuiltIn }.map {

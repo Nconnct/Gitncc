@@ -12,15 +12,10 @@ import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.R
+import com.example.data.GitNconnectRepository
 import com.example.data.local.AppDatabase
-import com.example.data.local.AppPreferences
 import com.example.data.local.RepositoryEntity
-import com.example.data.local.SecretVault
-import com.example.data.local.SyncLogEntity
-import com.example.data.local.SyncStatus
-import com.example.git.GitEngine
 import kotlinx.coroutines.flow.first
-import java.io.File
 
 class RepoSyncWorker(
     appContext: Context,
@@ -30,10 +25,7 @@ class RepoSyncWorker(
     override suspend fun doWork(): Result {
         val db = AppDatabase.getInstance(applicationContext)
         val repoDao = db.repositoryDao()
-        val syncLogDao = db.syncLogDao()
-        val vault = SecretVault(applicationContext)
-        val prefs = AppPreferences(applicationContext)
-        val gitEngine = GitEngine()
+        val manager = GitNconnectRepository(applicationContext)
 
         val targetRepoId = inputData.getString(KEY_REPO_ID)
         val repos: List<RepositoryEntity> = if (!targetRepoId.isNullOrBlank()) {
@@ -48,68 +40,11 @@ class RepoSyncWorker(
         var syncedCount = 0
 
         for (repo in repos) {
-            val dir = File(repo.localPath)
-            if (!dir.exists() || !File(dir, ".git").exists()) {
-                val msg = "Repository directory missing on device"
-                repoDao.update(
-                    repo.copy(
-                        lastSyncStatus = SyncStatus.ERROR.name,
-                        lastSyncMessage = msg,
-                    ),
-                )
-                syncLogDao.insert(
-                    SyncLogEntity(
-                        repoId = repo.id,
-                        repoName = repo.name,
-                        operation = "SYNC",
-                        status = SyncStatus.ERROR.name,
-                        message = msg,
-                    ),
-                )
-                anyFailure = true
-                continue
-            }
-
-            repoDao.update(repo.copy(lastSyncStatus = SyncStatus.SYNCING.name))
-            val token = vault.getSecret(repo.credentialRef)
-            val result = runCatching {
-                gitEngine.sync(dir, repo.username, token)
-            }.getOrElse { err ->
-                com.example.git.GitSyncResult(
-                    success = false,
-                    message = err.message ?: "Sync failed",
-                    currentBranch = repo.currentBranch,
-                )
-            }
-
-            val finalStatus = when {
-                result.hasConflicts -> SyncStatus.CONFLICT
-                result.success -> SyncStatus.SUCCESS
-                else -> SyncStatus.ERROR
-            }
+            val result = manager.syncRepository(repo.id)
             if (!result.success) anyFailure = true else syncedCount++
-
-            repoDao.update(
-                repo.copy(
-                    currentBranch = result.currentBranch,
-                    lastSyncStatus = finalStatus.name,
-                    lastSyncMessage = result.message,
-                    lastSyncedAt = System.currentTimeMillis(),
-                ),
-            )
-            syncLogDao.insert(
-                SyncLogEntity(
-                    repoId = repo.id,
-                    repoName = repo.name,
-                    operation = "SYNC",
-                    status = finalStatus.name,
-                    message = result.message,
-                    filesChanged = result.filesChanged,
-                ),
-            )
         }
 
-        val settings = prefs.settings.first()
+        val settings = manager.settings.first()
         if (settings.syncNotificationsEnabled) {
             postSyncNotification(
                 context = applicationContext,
