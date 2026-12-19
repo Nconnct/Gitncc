@@ -36,11 +36,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -49,9 +55,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -84,10 +93,13 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.horizontalScroll
 import com.example.data.local.RepositoryEntity
 import com.example.data.local.UserSettings
+import com.example.github.GitHubApiClient
 import com.example.github.GitHubRepo
 import com.example.ui.GitHubUiState
+import com.example.ui.RepoExtrasUiState
 import com.example.ui.theme.MonoTextStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -95,6 +107,7 @@ import com.example.ui.theme.MonoTextStyle
 fun GitHubScreen(
     settings: UserSettings,
     githubState: GitHubUiState,
+    repoExtrasState: RepoExtrasUiState = RepoExtrasUiState(),
     localRepositories: List<RepositoryEntity>,
     resolveFolderName: (Uri) -> String,
     onSignInToken: (String) -> Unit,
@@ -115,15 +128,38 @@ fun GitHubScreen(
         linkedFolderUri: Uri?,
         autoSync: Boolean,
     ) -> Unit,
+    onEditGitHubRepo: (
+        repo: GitHubRepo,
+        newName: String,
+        description: String,
+        homepage: String,
+        isPrivate: Boolean,
+        defaultBranch: String,
+        hasIssues: Boolean,
+        hasWiki: Boolean,
+        archived: Boolean,
+        topics: List<String>,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onDeleteGitHubRepo: (GitHubRepo) -> Unit = {},
+    onStarGitHubRepo: (GitHubRepo) -> Unit = {},
+    onOpenRepoIssues: (GitHubRepo) -> Unit = {},
+    onCloseRepoIssues: () -> Unit = {},
+    onCreateIssue: (title: String, body: String) -> Unit = { _, _ -> },
+    onOpenRepoActions: (GitHubRepo) -> Unit = {},
+    onNotify: (String) -> Unit = {},
     onOpenConnectedRepo: (String) -> Unit,
     hasClientSecret: Boolean = false,
     buildAuthorizeUrl: (String) -> String = { "" },
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val isSignedIn = settings.githubLogin.isNotBlank()
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("ALL") }
     var repoToClone by remember { mutableStateOf<GitHubRepo?>(null) }
+    var repoToEdit by remember { mutableStateOf<GitHubRepo?>(null) }
+    var repoToDelete by remember { mutableStateOf<GitHubRepo?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
 
     val connectedByUrl = remember(localRepositories) {
@@ -322,6 +358,18 @@ fun GitHubScreen(
                                         localRepo = localRepo,
                                         onCloneAndLink = { repoToClone = ghRepo },
                                         onOpenLocal = { localRepo?.let { onOpenConnectedRepo(it.id) } },
+                                        onEdit = { repoToEdit = ghRepo },
+                                        onIssues = { onOpenRepoIssues(ghRepo) },
+                                        onOpenActions = { onOpenRepoActions(ghRepo) },
+                                        onStar = { onStarGitHubRepo(ghRepo) },
+                                        onCopyCloneUrl = {
+                                            clipboard.setText(AnnotatedString(ghRepo.cloneUrl))
+                                            onNotify("Copied clone URL")
+                                        },
+                                        onOpenOnGitHub = {
+                                            runCatching { launchCustomTab(context, ghRepo.htmlUrl) }
+                                        },
+                                        onDelete = { repoToDelete = ghRepo },
                                         modifier = Modifier.animateItem(
                                             fadeInSpec = tween(200),
                                             placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
@@ -358,6 +406,59 @@ fun GitHubScreen(
                 showCreateDialog = false
                 onCreateGitHubRepo(name, desc, isPriv, folderUri, autoSync)
             },
+        )
+    }
+
+    repoToEdit?.let { target ->
+        EditGitHubRepoDialog(
+            repo = target,
+            onDismiss = { repoToEdit = null },
+            onSave = { newName, desc, homepage, isPriv, defaultBranch, hasIssues, hasWiki, archived, topics ->
+                repoToEdit = null
+                onEditGitHubRepo(
+                    target,
+                    newName,
+                    desc,
+                    homepage,
+                    isPriv,
+                    defaultBranch,
+                    hasIssues,
+                    hasWiki,
+                    archived,
+                    topics,
+                )
+            },
+        )
+    }
+
+    repoToDelete?.let { target ->
+        val hasDeleteScope = remember(settings.githubScopes, settings.githubOAuthClientId) {
+            GitHubApiClient.isGitHubAppClientId(settings.githubOAuthClientId) ||
+                settings.githubScopes.isBlank() ||
+                GitHubApiClient.hasDeleteRepoScope(settings.githubScopes)
+        }
+        DeleteGitHubRepoDialog(
+            repo = target,
+            hasDeleteScope = hasDeleteScope,
+            onDismiss = { repoToDelete = null },
+            onConfirmDelete = {
+                repoToDelete = null
+                onDeleteGitHubRepo(target)
+            },
+        )
+    }
+
+    repoExtrasState.activeRepo?.let { target ->
+        GitHubIssuesPrSheet(
+            repo = target,
+            issues = repoExtrasState.issues,
+            pullRequests = repoExtrasState.pullRequests,
+            isLoading = repoExtrasState.isLoading,
+            isCreatingIssue = repoExtrasState.isCreatingIssue,
+            error = repoExtrasState.error,
+            onDismiss = onCloseRepoIssues,
+            onCreateIssue = onCreateIssue,
+            onOpenUrl = { url -> runCatching { launchCustomTab(context, url) } },
         )
     }
 }
@@ -618,8 +719,17 @@ private fun GitHubRepoCard(
     localRepo: RepositoryEntity?,
     onCloneAndLink: () -> Unit,
     onOpenLocal: () -> Unit,
+    onEdit: () -> Unit,
+    onIssues: () -> Unit,
+    onOpenActions: () -> Unit,
+    onStar: () -> Unit,
+    onCopyCloneUrl: () -> Unit,
+    onOpenOnGitHub: () -> Unit,
+    onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         shape = RoundedCornerShape(18.dp),
@@ -649,10 +759,106 @@ private fun GitHubRepoCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (repo.stargazersCount > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.tertiary)
-                        Text("${repo.stargazersCount}", style = MaterialTheme.typography.labelSmall)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (repo.archived) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.padding(end = 6.dp),
+                        ) {
+                            Text(
+                                "Archived",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (repo.stargazersCount > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(end = 2.dp),
+                        ) {
+                            Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.tertiary)
+                            Text("${repo.stargazersCount}", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("repo_menu_${repo.name}"),
+                        ) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "Repository actions")
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Edit Repository") },
+                                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEdit()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Issues & PRs") },
+                                leadingIcon = { Icon(Icons.Rounded.BugReport, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onIssues()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Build APK / Actions") },
+                                leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenActions()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Star Repository") },
+                                leadingIcon = { Icon(Icons.Rounded.Star, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onStar()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy Clone URL") },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyCloneUrl()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Open on GitHub") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenOnGitHub()
+                                },
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Delete Repository", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.DeleteForever,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -665,6 +871,27 @@ private fun GitHubRepoCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            if (repo.topics.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    repo.topics.take(5).forEach { topic ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                text = topic,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             Row(

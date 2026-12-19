@@ -68,6 +68,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.ai.configureAppCheck
 import com.example.data.local.ThemeMode
 import com.example.ui.MainViewModel
 import com.example.ui.navigation.ActionsRoute
@@ -90,6 +91,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Must run before setContent, ViewModels, or any Firebase.ai inference calls.
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         intent?.data?.let { viewModel.handleOAuthDeepLink(it) }
 
@@ -157,6 +160,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
     val githubState by viewModel.githubState.collectAsStateWithLifecycle()
     val actionsState by viewModel.actionsState.collectAsStateWithLifecycle()
+    val repoExtrasState by viewModel.repoExtrasState.collectAsStateWithLifecycle()
     val isCloning by viewModel.isCloningOrCreating.collectAsStateWithLifecycle()
     val cloneProgress by viewModel.cloneProgress.collectAsStateWithLifecycle()
 
@@ -453,6 +457,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                 GitHubScreen(
                     settings = settings,
                     githubState = githubState,
+                    repoExtrasState = repoExtrasState,
                     localRepositories = repositories,
                     resolveFolderName = viewModel::resolveFolderName,
                     onSignInToken = viewModel::signInWithGitHubToken,
@@ -490,6 +495,17 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                             },
                         )
                     },
+                    onEditGitHubRepo = viewModel::updateGitHubRepo,
+                    onDeleteGitHubRepo = viewModel::deleteGitHubRepo,
+                    onStarGitHubRepo = viewModel::starGitHubRepo,
+                    onOpenRepoIssues = viewModel::openRepoIssuesSheet,
+                    onCloseRepoIssues = viewModel::closeRepoIssuesSheet,
+                    onCreateIssue = viewModel::createGitHubIssue,
+                    onOpenRepoActions = { ghRepo ->
+                        viewModel.selectActionsRepo(ghRepo)
+                        navigateTopLevel(ActionsRoute)
+                    },
+                    onNotify = viewModel::emitMessage,
                     onOpenConnectedRepo = { repoId ->
                         navController.navigate(RepoWorkspaceRoute(repoId))
                     },
@@ -517,6 +533,13 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                         viewModel.signOutGitHub()
                         navigateTopLevel(GitHubRoute)
                     },
+                    onSelectAiTarget = viewModel::selectAiWorkflowTarget,
+                    onGenerateAiWorkflow = viewModel::generateAiWorkflowYaml,
+                    onUpdateGeneratedYaml = viewModel::updateGeneratedWorkflowYaml,
+                    onUpdateGeneratedFileName = viewModel::updateGeneratedWorkflowFileName,
+                    onPushGeneratedWorkflow = viewModel::pushGeneratedWorkflowToGitHub,
+                    onClearGeneratedWorkflow = viewModel::clearGeneratedWorkflow,
+                    onNotify = viewModel::emitMessage,
                 )
             }
 

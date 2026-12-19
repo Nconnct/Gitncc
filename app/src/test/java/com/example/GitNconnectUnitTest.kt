@@ -223,6 +223,38 @@ class GitNconnectUnitTest {
         val flutterYaml = com.example.github.ApkWorkflowTemplates.flutterWorkflow("main")
         assertTrue(flutterYaml.contains("workflow_dispatch:"))
         assertTrue(flutterYaml.contains("flutter build apk"))
+
+        assertTrue(com.example.github.GitHubApiClient.hasDeleteRepoScope("repo, workflow, delete_repo"))
+        assertFalse(com.example.github.GitHubApiClient.hasDeleteRepoScope("repo, workflow, read:user"))
+        assertFalse(com.example.github.GitHubApiClient.hasDeleteRepoScope(""))
+
+        val selectedManifests = com.example.ai.WorkflowAiEngine.selectKeyManifestPaths(
+            listOf(
+                "README.md",
+                "src/main/java/App.kt",
+                "build.gradle.kts",
+                "app/build.gradle.kts",
+                "node_modules/react/package.json",
+                "src-tauri/tauri.conf.json",
+                "desktop/App.csproj",
+                "ios/Runner/Info.plist",
+                "random/notes.txt",
+            ),
+        )
+        assertTrue(selectedManifests.contains("build.gradle.kts"))
+        assertTrue(selectedManifests.contains("src-tauri/tauri.conf.json"))
+        assertTrue(selectedManifests.contains("desktop/App.csproj"))
+        assertFalse(selectedManifests.any { it.contains("node_modules/") })
+        assertFalse(selectedManifests.contains("random/notes.txt"))
+
+        assertEquals(
+            "build-windows-exe.yml",
+            com.example.ai.WorkflowAiEngine.sanitizeWorkflowFileName("Build Windows EXE"),
+        )
+        assertEquals(
+            "android.yml",
+            com.example.ai.WorkflowAiEngine.sanitizeWorkflowFileName(".github/workflows/android.yml"),
+        )
     }
 
     private fun buildTestGgufHeader(

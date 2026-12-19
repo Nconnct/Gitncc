@@ -35,6 +35,7 @@ data class GitHubRepo(
     val name: String,
     val fullName: String,
     val description: String = "",
+    val homepage: String = "",
     val cloneUrl: String,
     val htmlUrl: String,
     val defaultBranch: String = "main",
@@ -43,6 +44,37 @@ data class GitHubRepo(
     val stargazersCount: Int = 0,
     val updatedAt: String = "",
     val ownerLogin: String = "",
+    val hasIssues: Boolean = true,
+    val hasWiki: Boolean = true,
+    val archived: Boolean = false,
+    val topics: List<String> = emptyList(),
+)
+
+@Serializable
+data class GitHubIssue(
+    val id: Long,
+    val number: Int,
+    val title: String,
+    val body: String = "",
+    val state: String = "open",
+    val authorLogin: String = "",
+    val htmlUrl: String = "",
+    val commentsCount: Int = 0,
+    val isPullRequest: Boolean = false,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class GitHubPullRequest(
+    val id: Long,
+    val number: Int,
+    val title: String,
+    val state: String = "open",
+    val authorLogin: String = "",
+    val headBranch: String = "",
+    val baseBranch: String = "",
+    val htmlUrl: String = "",
+    val draft: Boolean = false,
 )
 
 data class GitHubDeviceCode(
@@ -144,22 +176,7 @@ class GitHubApiClient {
                     }
                     val arr = json.parseToJsonElement(body).jsonArray
                     arr.map { el ->
-                        val obj = el.jsonObject
-                        val owner = obj["owner"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty()
-                        GitHubRepo(
-                            id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
-                            name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            fullName = obj["full_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            cloneUrl = obj["clone_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            defaultBranch = obj["default_branch"]?.jsonPrimitive?.contentOrNull ?: "main",
-                            isPrivate = obj["private"]?.jsonPrimitive?.contentOrNull == "true",
-                            language = obj["language"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            stargazersCount = obj["stargazers_count"]?.jsonPrimitive?.intOrNull ?: 0,
-                            updatedAt = obj["updated_at"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                            ownerLogin = owner,
-                        )
+                        parseRepo(el.jsonObject)
                     }
                 }
                 all.addAll(pageItems)
@@ -204,24 +221,272 @@ class GitHubApiClient {
                     }
                     error(msg)
                 }
-                val obj = json.parseToJsonElement(body).jsonObject
-                val owner = obj["owner"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty()
-                GitHubRepo(
+                parseRepo(json.parseToJsonElement(body).jsonObject)
+            }
+        }
+    }
+
+    suspend fun updateRepository(
+        token: String,
+        owner: String,
+        currentRepoName: String,
+        newName: String,
+        description: String,
+        homepage: String,
+        isPrivate: Boolean,
+        defaultBranch: String,
+        hasIssues: Boolean,
+        hasWiki: Boolean,
+        archived: Boolean,
+        topics: List<String>,
+    ): Result<GitHubRepo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("name", JsonPrimitive(newName.trim()))
+                put("description", JsonPrimitive(description.trim()))
+                put("homepage", JsonPrimitive(homepage.trim()))
+                put("private", JsonPrimitive(isPrivate))
+                if (defaultBranch.isNotBlank()) {
+                    put("default_branch", JsonPrimitive(defaultBranch.trim()))
+                }
+                put("has_issues", JsonPrimitive(hasIssues))
+                put("has_wiki", JsonPrimitive(hasWiki))
+                put("archived", JsonPrimitive(archived))
+            }.toString()
+
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$currentRepoName")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .patch(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            var updated = client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val scopesHeader = resp.header("X-OAuth-Scopes").orEmpty()
+                    val msg = if ((resp.code == 403 || resp.code == 404) && !hasRequiredRepoScope(scopesHeader)) {
+                        "Missing 'repo' permission to edit repository settings. Sign out and sign in again."
+                    } else {
+                        "Failed to update repository (HTTP ${resp.code}): ${extractMessage(body)}"
+                    }
+                    error(msg)
+                }
+                parseRepo(json.parseToJsonElement(body).jsonObject)
+            }
+
+            // Update topics cleanly using the dedicated topics endpoint
+            val cleanTopics = topics.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+            val topicsPayload = buildJsonObject {
+                put(
+                    "names",
+                    kotlinx.serialization.json.JsonArray(cleanTopics.map { JsonPrimitive(it) }),
+                )
+            }.toString()
+            val topicsReq = Request.Builder()
+                .url("https://api.github.com/repos/$owner/${updated.name}/topics")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .put(topicsPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            runCatching {
+                client.newCall(topicsReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        updated = updated.copy(topics = cleanTopics)
+                    }
+                }
+            }
+            updated
+        }
+    }
+
+    suspend fun deleteRepository(
+        token: String,
+        owner: String,
+        repoName: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repoName")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val scopesHeader = resp.header("X-OAuth-Scopes").orEmpty()
+                    val msg = if (resp.code == 403 && !hasDeleteRepoScope(scopesHeader)) {
+                        "Your current GitHub sign-in is missing the 'delete_repo' permission. Sign out and sign back in to allow deleting repositories."
+                    } else {
+                        "Failed to delete repository (HTTP ${resp.code}): ${extractMessage(body)}"
+                    }
+                    error(msg)
+                }
+            }
+        }
+    }
+
+    suspend fun setRepositoryStarred(
+        token: String,
+        owner: String,
+        repoName: String,
+        starred: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val builder = Request.Builder()
+                .url("https://api.github.com/user/starred/$owner/$repoName")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+            val req = if (starred) {
+                builder.put("".toRequestBody(null)).build()
+            } else {
+                builder.delete().build()
+            }
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("Failed to update star (HTTP ${resp.code}): ${extractMessage(resp.body?.string().orEmpty())}")
+                }
+            }
+        }
+    }
+
+    suspend fun listIssues(
+        token: String,
+        owner: String,
+        repoName: String,
+        state: String = "open",
+    ): Result<List<GitHubIssue>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repoName/issues?state=$state&per_page=30")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("Failed to load issues (HTTP ${resp.code}): ${extractMessage(body)}")
+                json.parseToJsonElement(body).jsonArray.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    if (obj.containsKey("pull_request")) return@mapNotNull null
+                    GitHubIssue(
+                        id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                        number = obj["number"]?.jsonPrimitive?.intOrNull ?: 0,
+                        title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        body = obj["body"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        state = obj["state"]?.jsonPrimitive?.contentOrNull ?: "open",
+                        authorLogin = obj["user"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        commentsCount = obj["comments"]?.jsonPrimitive?.intOrNull ?: 0,
+                        isPullRequest = false,
+                        updatedAt = obj["updated_at"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun createIssue(
+        token: String,
+        owner: String,
+        repoName: String,
+        title: String,
+        body: String,
+    ): Result<GitHubIssue> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("title", JsonPrimitive(title.trim()))
+                if (body.isNotBlank()) put("body", JsonPrimitive(body.trim()))
+            }.toString()
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repoName/issues")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val respBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("Failed to create issue (HTTP ${resp.code}): ${extractMessage(respBody)}")
+                val obj = json.parseToJsonElement(respBody).jsonObject
+                GitHubIssue(
                     id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
-                    name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    fullName = obj["full_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    cloneUrl = obj["clone_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    number = obj["number"]?.jsonPrimitive?.intOrNull ?: 0,
+                    title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    body = obj["body"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    state = obj["state"]?.jsonPrimitive?.contentOrNull ?: "open",
+                    authorLogin = obj["user"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty(),
                     htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    defaultBranch = obj["default_branch"]?.jsonPrimitive?.contentOrNull ?: "main",
-                    isPrivate = obj["private"]?.jsonPrimitive?.contentOrNull == "true",
-                    language = obj["language"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    stargazersCount = 0,
+                    commentsCount = obj["comments"]?.jsonPrimitive?.intOrNull ?: 0,
                     updatedAt = obj["updated_at"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    ownerLogin = owner,
                 )
             }
         }
+    }
+
+    suspend fun listPullRequests(
+        token: String,
+        owner: String,
+        repoName: String,
+        state: String = "open",
+    ): Result<List<GitHubPullRequest>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repoName/pulls?state=$state&per_page=30")
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("Authorization", "Bearer ${token.trim()}")
+                .addHeader("X-GitHub-Api-Version", "2022-11-28")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("Failed to load pull requests (HTTP ${resp.code}): ${extractMessage(body)}")
+                json.parseToJsonElement(body).jsonArray.map { el ->
+                    val obj = el.jsonObject
+                    GitHubPullRequest(
+                        id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+                        number = obj["number"]?.jsonPrimitive?.intOrNull ?: 0,
+                        title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        state = obj["state"]?.jsonPrimitive?.contentOrNull ?: "open",
+                        authorLogin = obj["user"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        headBranch = obj["head"]?.jsonObject?.get("ref")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        baseBranch = obj["base"]?.jsonObject?.get("ref")?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        draft = obj["draft"]?.jsonPrimitive?.contentOrNull == "true",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parseRepo(obj: kotlinx.serialization.json.JsonObject): GitHubRepo {
+        val owner = obj["owner"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val topics = obj["topics"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+        return GitHubRepo(
+            id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+            name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            fullName = obj["full_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            homepage = obj["homepage"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            cloneUrl = obj["clone_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            defaultBranch = obj["default_branch"]?.jsonPrimitive?.contentOrNull ?: "main",
+            isPrivate = obj["private"]?.jsonPrimitive?.contentOrNull == "true",
+            language = obj["language"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            stargazersCount = obj["stargazers_count"]?.jsonPrimitive?.intOrNull ?: 0,
+            updatedAt = obj["updated_at"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            ownerLogin = owner,
+            hasIssues = obj["has_issues"]?.jsonPrimitive?.contentOrNull != "false",
+            hasWiki = obj["has_wiki"]?.jsonPrimitive?.contentOrNull != "false",
+            archived = obj["archived"]?.jsonPrimitive?.contentOrNull == "true",
+            topics = topics,
+        )
     }
 
     suspend fun requestDeviceCode(clientId: String): Result<GitHubDeviceCode> = withContext(Dispatchers.IO) {
@@ -347,7 +612,7 @@ class GitHubApiClient {
     }
 
     companion object {
-        const val DEFAULT_OAUTH_SCOPES = "repo workflow read:user user:email"
+        const val DEFAULT_OAUTH_SCOPES = "repo workflow delete_repo read:user user:email"
 
         fun isGitHubAppClientId(clientId: String): Boolean {
             val id = clientId.trim()
@@ -358,6 +623,11 @@ class GitHubApiClient {
             val tokens = scopesHeader.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
             if (tokens.isEmpty()) return false
             return tokens.contains("repo") || tokens.contains("public_repo")
+        }
+
+        fun hasDeleteRepoScope(scopesHeader: String): Boolean {
+            val tokens = scopesHeader.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+            return tokens.contains("delete_repo")
         }
 
         fun buildAuthorizeUrl(

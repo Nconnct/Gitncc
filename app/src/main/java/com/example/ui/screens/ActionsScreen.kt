@@ -40,9 +40,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -68,6 +72,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -85,10 +90,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.GeneratedWorkflowResult
+import com.example.ai.WorkflowTarget
 import com.example.data.local.UserSettings
 import com.example.github.ApkProjectType
 import com.example.github.GitHubApiClient
@@ -117,9 +126,17 @@ fun ActionsScreen(
     onDownloadArtifact: (GitHubArtifact) -> Unit,
     onOpenGitHubTab: () -> Unit,
     onReconnectGitHub: () -> Unit,
+    onSelectAiTarget: (WorkflowTarget) -> Unit = {},
+    onGenerateAiWorkflow: () -> Unit = {},
+    onUpdateGeneratedYaml: (String) -> Unit = {},
+    onUpdateGeneratedFileName: (String) -> Unit = {},
+    onPushGeneratedWorkflow: () -> Unit = {},
+    onClearGeneratedWorkflow: () -> Unit = {},
+    onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val isSignedIn = settings.githubLogin.isNotBlank()
     val hasRepoScope = remember(settings.githubScopes, settings.githubOAuthClientId) {
         GitHubApiClient.isGitHubAppClientId(settings.githubOAuthClientId) ||
@@ -408,6 +425,29 @@ fun ActionsScreen(
                                 }
                             }
 
+                            // Single-purpose AI Workflow .yml Generator (Firebase AI Logic)
+                            item(key = "ai_workflow_generator") {
+                                AiWorkflowGeneratorCard(
+                                    selectedTarget = state.selectedAiTarget,
+                                    branch = state.selectedBranch,
+                                    isGenerating = state.isGeneratingWorkflow,
+                                    statusText = state.aiWorkflowStatusText,
+                                    error = state.aiWorkflowError,
+                                    generated = state.generatedWorkflow,
+                                    isPushing = state.isPushingWorkflow,
+                                    onSelectTarget = onSelectAiTarget,
+                                    onGenerate = onGenerateAiWorkflow,
+                                    onUpdateFileName = onUpdateGeneratedFileName,
+                                    onUpdateYaml = onUpdateGeneratedYaml,
+                                    onCopyYaml = { yaml ->
+                                        clipboard.setText(AnnotatedString(yaml))
+                                        onNotify("Copied workflow YAML")
+                                    },
+                                    onPushToGitHub = onPushGeneratedWorkflow,
+                                    onClear = onClearGeneratedWorkflow,
+                                )
+                            }
+
                             // Last downloaded APK card
                             state.lastDownloadedApk?.let { apk ->
                                 item(key = "last_downloaded_apk") {
@@ -630,6 +670,252 @@ fun ActionsScreen(
                                             placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
                                         ),
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiWorkflowGeneratorCard(
+    selectedTarget: WorkflowTarget,
+    branch: String,
+    isGenerating: Boolean,
+    statusText: String,
+    error: String?,
+    generated: GeneratedWorkflowResult?,
+    isPushing: Boolean,
+    onSelectTarget: (WorkflowTarget) -> Unit,
+    onGenerate: () -> Unit,
+    onUpdateFileName: (String) -> Unit,
+    onUpdateYaml: (String) -> Unit,
+    onCopyYaml: (String) -> Unit,
+    onPushToGitHub: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column {
+                        Text("AI Workflow Generator (.yml)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Reads your project files & builds .yml for APK, EXE, DMG, iOS, Linux or Web",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                WorkflowTarget.entries.forEach { target ->
+                    FilterChip(
+                        selected = selectedTarget == target,
+                        onClick = { onSelectTarget(target) },
+                        label = { Text(target.label, maxLines = 1) },
+                    )
+                }
+            }
+
+            Button(
+                onClick = onGenerate,
+                enabled = !isGenerating && !isPushing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("ai_generate_workflow_button"),
+            ) {
+                if (isGenerating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Analyzing project...")
+                } else {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Scan Project & Generate .yml")
+                }
+            }
+
+            if (isGenerating && statusText.isNotBlank()) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            error?.let { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = generated != null) {
+                generated?.let { result ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                ) {
+                                    Text(
+                                        result.detectedStack,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                                IconButton(onClick = onClear) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss generated workflow")
+                                }
+                            }
+
+                            if (result.detectedPlatforms.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    result.detectedPlatforms.forEach { plat ->
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            shape = RoundedCornerShape(6.dp),
+                                        ) {
+                                            Text(
+                                                plat,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (result.summary.isNotBlank()) {
+                                Text(
+                                    result.summary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = result.workflowFileName,
+                                onValueChange = onUpdateFileName,
+                                label = { Text("File in .github/workflows/") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_workflow_filename_input"),
+                            )
+
+                            OutlinedTextField(
+                                value = result.yamlContent,
+                                onValueChange = onUpdateYaml,
+                                label = { Text("Generated YAML") },
+                                textStyle = MonoTextStyle,
+                                minLines = 8,
+                                maxLines = 16,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("ai_workflow_yaml_editor"),
+                            )
+
+                            if (result.artifactHints.isNotEmpty()) {
+                                Text(
+                                    "Artifacts: ${result.artifactHints.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onCopyYaml(result.yamlContent) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("ai_workflow_copy_button"),
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy")
+                                }
+                                Button(
+                                    onClick = onPushToGitHub,
+                                    enabled = !isPushing && result.yamlContent.isNotBlank(),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .height(48.dp)
+                                        .testTag("ai_workflow_push_button"),
+                                ) {
+                                    if (isPushing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                        )
+                                    } else {
+                                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (isPushing) "Pushing..." else "Push to $branch")
                                 }
                             }
                         }

@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiStreamEvent
 import com.example.ai.DeviceMemorySummary
+import com.example.ai.GeneratedWorkflowResult
+import com.example.ai.WorkflowAiEngine
+import com.example.ai.WorkflowTarget
 import com.example.data.GitNconnectRepository
 import com.example.data.local.AiProviderEntity
 import com.example.data.local.LocalModelEntity
@@ -25,6 +28,8 @@ import com.example.github.DevicePollResult
 import com.example.github.GitHubApiClient
 import com.example.github.GitHubArtifact
 import com.example.github.GitHubDeviceCode
+import com.example.github.GitHubIssue
+import com.example.github.GitHubPullRequest
 import com.example.github.GitHubRepo
 import com.example.github.GitHubWorkflow
 import com.example.github.GitHubWorkflowJob
@@ -98,6 +103,15 @@ data class GitHubUiState(
     val deviceFlowStatusText: String = "",
 )
 
+data class RepoExtrasUiState(
+    val activeRepo: GitHubRepo? = null,
+    val issues: List<GitHubIssue> = emptyList(),
+    val pullRequests: List<GitHubPullRequest> = emptyList(),
+    val isLoading: Boolean = false,
+    val isCreatingIssue: Boolean = false,
+    val error: String? = null,
+)
+
 data class ActionsUiState(
     val selectedRepo: GitHubRepo? = null,
     val selectedBranch: String = "main",
@@ -114,10 +128,17 @@ data class ActionsUiState(
     val isLoading: Boolean = false,
     val isTriggering: Boolean = false,
     val error: String? = null,
+    val selectedAiTarget: WorkflowTarget = WorkflowTarget.AUTO,
+    val isGeneratingWorkflow: Boolean = false,
+    val aiWorkflowStatusText: String = "",
+    val generatedWorkflow: GeneratedWorkflowResult? = null,
+    val aiWorkflowError: String? = null,
+    val isPushingWorkflow: Boolean = false,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = GitNconnectRepository(application)
+    private val workflowAiEngine by lazy { WorkflowAiEngine() }
 
     val repositories: StateFlow<List<RepositoryEntity>> = repository.repositories
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -150,6 +171,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _actionsState = MutableStateFlow(ActionsUiState())
     val actionsState: StateFlow<ActionsUiState> = _actionsState.asStateFlow()
+
+    private val _repoExtrasState = MutableStateFlow(RepoExtrasUiState())
+    val repoExtrasState: StateFlow<RepoExtrasUiState> = _repoExtrasState.asStateFlow()
 
     private val _isCloningOrCreating = MutableStateFlow(false)
     val isCloningOrCreating: StateFlow<Boolean> = _isCloningOrCreating.asStateFlow()
@@ -417,6 +441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.signOutGitHub()
             _githubState.value = GitHubUiState()
             _actionsState.value = ActionsUiState()
+            _repoExtrasState.value = RepoExtrasUiState()
             emitMessage("Signed out of GitHub")
         }
     }
@@ -631,6 +656,259 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     emitMessage(msg)
                 }
             _actionsState.update { it.copy(downloadingArtifactId = null) }
+        }
+    }
+
+    // --- GitHub Repository Management (Edit / Delete / Star / Issues / PRs) ---
+
+    fun updateGitHubRepo(
+        repo: GitHubRepo,
+        newName: String,
+        description: String,
+        homepage: String,
+        isPrivate: Boolean,
+        defaultBranch: String,
+        hasIssues: Boolean,
+        hasWiki: Boolean,
+        archived: Boolean,
+        topics: List<String>,
+    ) {
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.updateGitHubRepository(
+                owner = owner,
+                currentRepoName = repo.name,
+                newName = newName,
+                description = description,
+                homepage = homepage,
+                isPrivate = isPrivate,
+                defaultBranch = defaultBranch,
+                hasIssues = hasIssues,
+                hasWiki = hasWiki,
+                archived = archived,
+                topics = topics,
+            ).onSuccess { updated ->
+                _githubState.update { state ->
+                    state.copy(
+                        isLoading = false,
+                        repos = state.repos.map { if (it.id == repo.id) updated else it },
+                    )
+                }
+                if (_actionsState.value.selectedRepo?.id == repo.id) {
+                    _actionsState.update { it.copy(selectedRepo = updated, selectedBranch = updated.defaultBranch) }
+                }
+                emitMessage("Updated ${updated.fullName}")
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to update repository"
+                _githubState.update { it.copy(isLoading = false, error = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun deleteGitHubRepo(repo: GitHubRepo) {
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.deleteGitHubRepository(owner, repo.name)
+                .onSuccess {
+                    _githubState.update { state ->
+                        state.copy(
+                            isLoading = false,
+                            repos = state.repos.filterNot { it.id == repo.id },
+                        )
+                    }
+                    if (_actionsState.value.selectedRepo?.id == repo.id) {
+                        val nextRepo = _githubState.value.repos.firstOrNull()
+                        if (nextRepo != null) selectActionsRepo(nextRepo)
+                        else _actionsState.value = ActionsUiState()
+                    }
+                    emitMessage("Deleted ${repo.fullName} from GitHub")
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to delete repository"
+                    _githubState.update { it.copy(isLoading = false, error = msg) }
+                    emitMessage(msg)
+                }
+        }
+    }
+
+    fun starGitHubRepo(repo: GitHubRepo) {
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            repository.setGitHubRepoStarred(owner, repo.name, starred = true)
+                .onSuccess {
+                    emitMessage("Starred ${repo.fullName}")
+                    refreshGitHubRepos()
+                }
+                .onFailure { emitMessage(it.message ?: "Could not star repository") }
+        }
+    }
+
+    fun openRepoIssuesSheet(repo: GitHubRepo) {
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        _repoExtrasState.value = RepoExtrasUiState(activeRepo = repo, isLoading = true)
+        viewModelScope.launch {
+            val issuesRes = repository.listGitHubIssues(owner, repo.name)
+            val prsRes = repository.listGitHubPullRequests(owner, repo.name)
+            val err = issuesRes.exceptionOrNull()?.message ?: prsRes.exceptionOrNull()?.message
+            _repoExtrasState.update {
+                it.copy(
+                    issues = issuesRes.getOrDefault(emptyList()),
+                    pullRequests = prsRes.getOrDefault(emptyList()),
+                    isLoading = false,
+                    error = err,
+                )
+            }
+        }
+    }
+
+    fun closeRepoIssuesSheet() {
+        _repoExtrasState.value = RepoExtrasUiState()
+    }
+
+    fun createGitHubIssue(title: String, body: String) {
+        val repo = _repoExtrasState.value.activeRepo ?: return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            _repoExtrasState.update { it.copy(isCreatingIssue = true, error = null) }
+            repository.createGitHubIssue(owner, repo.name, title, body)
+                .onSuccess { created ->
+                    _repoExtrasState.update { state ->
+                        state.copy(
+                            isCreatingIssue = false,
+                            issues = listOf(created) + state.issues,
+                        )
+                    }
+                    emitMessage("Created issue #${created.number}")
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to create issue"
+                    _repoExtrasState.update { it.copy(isCreatingIssue = false, error = msg) }
+                    emitMessage(msg)
+                }
+        }
+    }
+
+    // --- AI Workflow .yml Generator (Firebase AI Logic) ---
+
+    fun selectAiWorkflowTarget(target: WorkflowTarget) {
+        _actionsState.update { it.copy(selectedAiTarget = target) }
+    }
+
+    fun generateAiWorkflowYaml() {
+        val state = _actionsState.value
+        val repo = state.selectedRepo ?: return
+        val branch = state.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        val target = state.selectedAiTarget
+
+        viewModelScope.launch {
+            _actionsState.update {
+                it.copy(
+                    isGeneratingWorkflow = true,
+                    aiWorkflowError = null,
+                    aiWorkflowStatusText = "Scanning ${repo.name} files & manifests...",
+                )
+            }
+            val snapshot = repository.scanRepoForWorkflowAi(owner, repo.name, repo.fullName, branch)
+                .getOrElse { err ->
+                    val msg = err.message ?: "Failed to scan repository files"
+                    _actionsState.update {
+                        it.copy(
+                            isGeneratingWorkflow = false,
+                            aiWorkflowStatusText = "",
+                            aiWorkflowError = msg,
+                        )
+                    }
+                    emitMessage(msg)
+                    return@launch
+                }
+
+            _actionsState.update {
+                it.copy(
+                    aiWorkflowStatusText = "Reading ${snapshot.manifestContents.size} manifests (${snapshot.filePaths.size} files) & writing .yml...",
+                )
+            }
+
+            workflowAiEngine.generateWorkflow(snapshot, target)
+                .onSuccess { result ->
+                    _actionsState.update {
+                        it.copy(
+                            isGeneratingWorkflow = false,
+                            aiWorkflowStatusText = "",
+                            generatedWorkflow = result,
+                            aiWorkflowError = null,
+                        )
+                    }
+                    emitMessage("Generated .github/workflows/${result.workflowFileName}")
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "AI workflow generation failed"
+                    _actionsState.update {
+                        it.copy(
+                            isGeneratingWorkflow = false,
+                            aiWorkflowStatusText = "",
+                            aiWorkflowError = msg,
+                        )
+                    }
+                    emitMessage(msg)
+                }
+        }
+    }
+
+    fun updateGeneratedWorkflowYaml(newYaml: String) {
+        _actionsState.update { state ->
+            val current = state.generatedWorkflow ?: return@update state
+            state.copy(generatedWorkflow = current.copy(yamlContent = newYaml))
+        }
+    }
+
+    fun updateGeneratedWorkflowFileName(newName: String) {
+        _actionsState.update { state ->
+            val current = state.generatedWorkflow ?: return@update state
+            state.copy(generatedWorkflow = current.copy(workflowFileName = newName))
+        }
+    }
+
+    fun pushGeneratedWorkflowToGitHub() {
+        val state = _actionsState.value
+        val repo = state.selectedRepo ?: return
+        val draft = state.generatedWorkflow ?: return
+        val branch = state.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+
+        viewModelScope.launch {
+            _actionsState.update { it.copy(isPushingWorkflow = true, aiWorkflowError = null) }
+            repository.commitCustomWorkflow(
+                owner = owner,
+                repo = repo.name,
+                branch = branch,
+                fileName = draft.workflowFileName,
+                yamlContent = draft.yamlContent,
+            ).onSuccess { committedPath ->
+                _actionsState.update {
+                    it.copy(
+                        isPushingWorkflow = false,
+                        generatedWorkflow = null,
+                        aiWorkflowError = null,
+                    )
+                }
+                emitMessage("Pushed $committedPath to ${repo.name} ($branch)")
+                delay(1500L)
+                refreshActionsData(repo)
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to push workflow to GitHub"
+                _actionsState.update { it.copy(isPushingWorkflow = false, aiWorkflowError = msg) }
+                emitMessage(msg)
+            }
+        }
+    }
+
+    fun clearGeneratedWorkflow() {
+        _actionsState.update {
+            it.copy(generatedWorkflow = null, aiWorkflowError = null, aiWorkflowStatusText = "")
         }
     }
 

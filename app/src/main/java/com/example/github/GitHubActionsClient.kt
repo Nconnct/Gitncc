@@ -433,6 +433,110 @@ class GitHubActionsClient {
         }
     }
 
+    suspend fun listRepoFileTree(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String,
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedBranch = java.net.URLEncoder.encode(branch, "UTF-8").replace("+", "%20")
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repo/git/trees/$encodedBranch?recursive=1")
+                .withGitHubHeaders(token)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) error("Failed to scan repo files (HTTP ${resp.code}): ${extractMessage(body)}")
+                val tree = json.parseToJsonElement(body).jsonObject["tree"]?.jsonArray ?: return@use emptyList()
+                tree.mapNotNull { el ->
+                    val obj = el.jsonObject
+                    val type = obj["type"]?.jsonPrimitive?.contentOrNull
+                    val path = obj["path"]?.jsonPrimitive?.contentOrNull
+                    if (type == "blob" && !path.isNullOrBlank()) path else null
+                }
+            }
+        }
+    }
+
+    suspend fun readRepoFileText(
+        token: String,
+        owner: String,
+        repo: String,
+        path: String,
+        ref: String,
+        maxChars: Int = 5000,
+    ): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repo/contents/$path?ref=$ref")
+                .withGitHubHeaders(token)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                val obj = json.parseToJsonElement(body).jsonObject
+                val contentB64 = obj["content"]?.jsonPrimitive?.contentOrNull ?: return@use null
+                val decoded = String(
+                    Base64.decode(contentB64.replace("\n", "").replace("\r", ""), Base64.DEFAULT),
+                    Charsets.UTF_8,
+                )
+                decoded.take(maxChars)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun commitCustomWorkflowFile(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String,
+        fileName: String,
+        yamlContent: String,
+        commitMessage: String = "ci: add AI-generated build workflow",
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeName = fileName.trim()
+                .substringAfterLast('/')
+                .replace(Regex("[^a-zA-Z0-9._-]"), "-")
+                .let { if (it.endsWith(".yml") || it.endsWith(".yaml")) it else "$it.yml" }
+                .ifBlank { "ai-build.yml" }
+            val path = ".github/workflows/$safeName"
+            val existingSha = getFileSha(token, owner, repo, path, branch)
+            val encoded = Base64.encodeToString(yamlContent.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+
+            val payload = buildJsonObject {
+                put("message", JsonPrimitive(commitMessage))
+                put("content", JsonPrimitive(encoded))
+                put("branch", JsonPrimitive(branch))
+                if (!existingSha.isNullOrBlank()) {
+                    put("sha", JsonPrimitive(existingSha))
+                }
+            }.toString()
+
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/$owner/$repo/contents/$path")
+                .withGitHubHeaders(token)
+                .put(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val msg = if (resp.code == 403 || resp.code == 404) {
+                        "Missing 'workflow' permission to push $path. Sign out and sign back in to grant full access."
+                    } else {
+                        "Failed to push workflow (HTTP ${resp.code}): ${extractMessage(body)}"
+                    }
+                    error(msg)
+                }
+                path
+            }
+        }
+    }
+
     suspend fun downloadArtifactZip(
         token: String,
         archiveDownloadUrl: String,

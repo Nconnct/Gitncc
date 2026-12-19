@@ -33,6 +33,8 @@ import com.example.git.GitSyncResult
 import com.example.git.RepoFileEntry
 import com.example.git.SshKeyGenerator
 import com.example.data.local.PendingDeviceFlowRecord
+import com.example.ai.ProjectManifestSnapshot
+import com.example.ai.WorkflowAiEngine
 import com.example.github.ApkDownloadHelper
 import com.example.github.ApkProjectType
 import com.example.github.DevicePollResult
@@ -40,6 +42,8 @@ import com.example.github.GitHubActionsClient
 import com.example.github.GitHubApiClient
 import com.example.github.GitHubArtifact
 import com.example.github.GitHubDeviceCode
+import com.example.github.GitHubIssue
+import com.example.github.GitHubPullRequest
 import com.example.github.GitHubRepo
 import com.example.github.GitHubUser
 import com.example.github.GitHubWorkflow
@@ -204,6 +208,72 @@ class GitNconnectRepository(private val context: Context) {
         return githubApi.createRepository(token, name, description, isPrivate, autoInit = true)
     }
 
+    suspend fun updateGitHubRepository(
+        owner: String,
+        currentRepoName: String,
+        newName: String,
+        description: String,
+        homepage: String,
+        isPrivate: Boolean,
+        defaultBranch: String,
+        hasIssues: Boolean,
+        hasWiki: Boolean,
+        archived: Boolean,
+        topics: List<String>,
+    ): Result<GitHubRepo> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.updateRepository(
+            token = token,
+            owner = owner,
+            currentRepoName = currentRepoName,
+            newName = newName,
+            description = description,
+            homepage = homepage,
+            isPrivate = isPrivate,
+            defaultBranch = defaultBranch,
+            hasIssues = hasIssues,
+            hasWiki = hasWiki,
+            archived = archived,
+            topics = topics,
+        )
+    }
+
+    suspend fun deleteGitHubRepository(owner: String, repoName: String): Result<Unit> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.deleteRepository(token, owner, repoName)
+    }
+
+    suspend fun setGitHubRepoStarred(owner: String, repoName: String, starred: Boolean): Result<Unit> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.setRepositoryStarred(token, owner, repoName, starred)
+    }
+
+    suspend fun listGitHubIssues(owner: String, repoName: String): Result<List<GitHubIssue>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.listIssues(token, owner, repoName)
+    }
+
+    suspend fun createGitHubIssue(
+        owner: String,
+        repoName: String,
+        title: String,
+        body: String,
+    ): Result<GitHubIssue> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.createIssue(token, owner, repoName, title, body)
+    }
+
+    suspend fun listGitHubPullRequests(owner: String, repoName: String): Result<List<GitHubPullRequest>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubApi.listPullRequests(token, owner, repoName)
+    }
+
     suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> {
         val cleanId = clientId.trim()
         val res = githubApi.requestDeviceCode(cleanId)
@@ -296,6 +366,53 @@ class GitNconnectRepository(private val context: Context) {
         val token = vault.getSecret(KEY_GITHUB_TOKEN)
         if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
         return githubActions.commitApkBuildWorkflow(token, owner, repo, branch, projectType)
+    }
+
+    suspend fun scanRepoForWorkflowAi(
+        owner: String,
+        repo: String,
+        fullName: String,
+        branch: String,
+    ): Result<ProjectManifestSnapshot> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        val tree = githubActions.listRepoFileTree(token, owner, repo, branch)
+            .getOrElse { return Result.failure(it) }
+        val keyPaths = WorkflowAiEngine.selectKeyManifestPaths(tree)
+        val contents = linkedMapOf<String, String>()
+        for (path in keyPaths) {
+            val text = githubActions.readRepoFileText(token, owner, repo, path, branch, maxChars = 3500)
+            if (!text.isNullOrBlank()) {
+                contents[path] = text
+            }
+        }
+        return Result.success(
+            ProjectManifestSnapshot(
+                repoFullName = fullName,
+                branch = branch,
+                filePaths = tree,
+                manifestContents = contents,
+            ),
+        )
+    }
+
+    suspend fun commitCustomWorkflow(
+        owner: String,
+        repo: String,
+        branch: String,
+        fileName: String,
+        yamlContent: String,
+    ): Result<String> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.commitCustomWorkflowFile(
+            token = token,
+            owner = owner,
+            repo = repo,
+            branch = branch,
+            fileName = fileName,
+            yamlContent = yamlContent,
+        )
     }
 
     suspend fun downloadAndSaveArtifact(artifact: GitHubArtifact): Result<List<SavedApkResult>> {
