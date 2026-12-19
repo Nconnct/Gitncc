@@ -25,8 +25,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
 
 @Serializable
 data class GitHubWorkflow(
@@ -104,6 +105,8 @@ data class SavedApkResult(
     val sizeBytes: Long,
     val uriString: String,
     val savedLocationLabel: String,
+    val mimeType: String = "application/octet-stream",
+    val artifactId: Long = 0L,
 )
 
 class GitHubActionsClient {
@@ -117,10 +120,21 @@ class GitHubActionsClient {
 
     // Separate client with followRedirects = false so we never forward Authorization header to blob storage.
     private val rawRedirectClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(false)
         .followSslRedirects(false)
+        .build()
+
+    private val downloadClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     private fun Request.Builder.withGitHubHeaders(token: String): Request.Builder = this
@@ -262,7 +276,7 @@ class GitHubActionsClient {
     ): Result<List<GitHubArtifact>> = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder()
-                .url("https://api.github.com/repos/$owner/$repo/actions/runs/$runId/artifacts?per_page=20")
+                .url("https://api.github.com/repos/$owner/$repo/actions/runs/$runId/artifacts?per_page=50")
                 .withGitHubHeaders(token)
                 .get()
                 .build()
@@ -541,39 +555,99 @@ class GitHubActionsClient {
         token: String,
         archiveDownloadUrl: String,
         destZipFile: File,
+        expectedSizeBytes: Long = 0L,
+        fallbackOwner: String = "",
+        fallbackRepo: String = "",
+        artifactId: Long = 0L,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val initialReq = Request.Builder()
-                .url(archiveDownloadUrl)
-                .withGitHubHeaders(token)
-                .get()
-                .build()
-
-            var redirectUrl: String? = null
-            rawRedirectClient.newCall(initialReq).execute().use { resp ->
-                if (resp.code in 301..308) {
-                    redirectUrl = resp.header("Location")
-                } else if (resp.isSuccessful) {
-                    resp.body?.byteStream()?.use { input ->
-                        destZipFile.outputStream().use { out -> input.copyTo(out) }
-                    } ?: error("Empty artifact response")
-                    return@runCatching destZipFile
+            val initialUrl = archiveDownloadUrl.trim().ifBlank {
+                if (fallbackOwner.isNotBlank() && fallbackRepo.isNotBlank() && artifactId > 0L) {
+                    "https://api.github.com/repos/$fallbackOwner/$fallbackRepo/actions/artifacts/$artifactId/zip"
                 } else {
-                    val body = resp.body?.string().orEmpty()
-                    error("Artifact download failed (HTTP ${resp.code}): ${extractMessage(body)}")
+                    error("Artifact download URL is missing.")
                 }
             }
 
-            val signedUrl = redirectUrl ?: error("GitHub did not provide a download URL for this artifact")
-            val downloadReq = Request.Builder().url(signedUrl).get().build()
-            client.newCall(downloadReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    error("Artifact storage download failed (HTTP ${resp.code})")
+            var currentUrl = initialUrl
+            var redirectCount = 0
+            val maxRedirects = 6
+
+            while (true) {
+                val isGitHubApiHost = runCatching {
+                    URI(currentUrl).host.equals("api.github.com", ignoreCase = true)
+                }.getOrDefault(false)
+
+                val reqBuilder = Request.Builder()
+                    .url(currentUrl)
+                    .get()
+                if (isGitHubApiHost) {
+                    reqBuilder.withGitHubHeaders(token)
                 }
-                resp.body?.byteStream()?.use { input ->
-                    destZipFile.outputStream().use { out -> input.copyTo(out) }
-                } ?: error("Empty artifact file")
+
+                val activeClient = if (isGitHubApiHost) rawRedirectClient else downloadClient
+                var nextUrl: String? = null
+                var finishedFile: File? = null
+
+                activeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code in 301..308) {
+                        val location = resp.header("Location")?.trim()
+                        if (location.isNullOrBlank()) {
+                            error("GitHub redirected without a download location (HTTP ${resp.code}).")
+                        }
+                        if (redirectCount >= maxRedirects) {
+                            error("Too many redirects while downloading artifact.")
+                        }
+                        nextUrl = runCatching {
+                            URI(currentUrl).resolve(location).toString()
+                        }.getOrDefault(location)
+                        redirectCount++
+                    } else if (resp.isSuccessful) {
+                        val body = resp.body ?: error("Empty artifact response from server.")
+                        val contentLength = body.contentLength().takeIf { it > 0L } ?: expectedSizeBytes
+                        destZipFile.parentFile?.mkdirs()
+                        if (destZipFile.exists()) destZipFile.delete()
+                        body.byteStream().use { input ->
+                            FileOutputStream(destZipFile).use { out ->
+                                val buffer = ByteArray(32 * 1024)
+                                var totalRead = 0L
+                                var lastReported = 0L
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    out.write(buffer, 0, read)
+                                    totalRead += read
+                                    if (totalRead - lastReported >= 64 * 1024L || totalRead == contentLength) {
+                                        lastReported = totalRead
+                                        onProgress(totalRead, contentLength)
+                                    }
+                                }
+                                out.flush()
+                                onProgress(totalRead, if (contentLength > 0L) contentLength else totalRead)
+                            }
+                        }
+                        if (!destZipFile.exists() || destZipFile.length() == 0L) {
+                            error("Downloaded artifact file was empty.")
+                        }
+                        finishedFile = destZipFile
+                    } else {
+                        val errBody = resp.body?.string().orEmpty()
+                        val msg = when (resp.code) {
+                            401 -> "GitHub sign-in expired. Please sign out and sign back in."
+                            403 -> "Permission denied downloading artifact (HTTP 403). Sign out and sign in again to grant full 'repo' access."
+                            404 -> "Artifact not found or no longer available (HTTP 404)."
+                            410 -> "This artifact has expired on GitHub and can no longer be downloaded."
+                            else -> "Artifact download failed (HTTP ${resp.code}): ${extractMessage(errBody)}"
+                        }
+                        error(msg)
+                    }
+                }
+
+                if (finishedFile != null) return@runCatching finishedFile!!
+                currentUrl = nextUrl ?: error("No download URL received.")
             }
+            @Suppress("UNREACHABLE_CODE")
             destZipFile
         }
     }
@@ -683,32 +757,78 @@ jobs:
 }
 
 object ApkDownloadHelper {
+    private val EXTRACTABLE_EXTENSIONS = listOf(
+        ".apk",
+        ".aab",
+        ".exe",
+        ".msi",
+        ".dmg",
+        ".ipa",
+        ".appimage",
+        ".deb",
+        ".rpm",
+        ".tar.gz",
+        ".pkg",
+        ".jar",
+    )
+
+    fun isExtractableBuildFile(entryName: String): Boolean {
+        val lower = entryName.lowercase()
+        return EXTRACTABLE_EXTENSIONS.any { lower.endsWith(it) }
+    }
+
+    fun guessMimeType(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".apk") -> "application/vnd.android.package-archive"
+            lower.endsWith(".zip") -> "application/zip"
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> "application/gzip"
+            lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".txt") || lower.endsWith(".log") -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
+
     suspend fun extractAndSaveToDownloads(
         context: Context,
         zipFile: File,
         artifactName: String,
+        artifactId: Long = 0L,
     ): Result<List<SavedApkResult>> = withContext(Dispatchers.IO) {
         runCatching {
             val saved = mutableListOf<SavedApkResult>()
-            ZipInputStream(zipFile.inputStream()).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
-                        val baseName = File(entry.name).name.ifBlank { "$artifactName.apk" }
-                        val safeName = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                        val tempApk = File(context.cacheDir, "apk_dl_$safeName")
-                        FileOutputStream(tempApk).use { out -> zis.copyTo(out) }
-                        val result = saveFileToDownloads(context, tempApk, safeName, "application/vnd.android.package-archive")
-                        tempApk.delete()
-                        saved.add(result)
+            val isRealZip = runCatching {
+                ZipFile(zipFile).use { zf ->
+                    val entries = zf.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (!entry.isDirectory && isExtractableBuildFile(entry.name)) {
+                            val baseName = File(entry.name).name.ifBlank { "$artifactName.bin" }
+                            val safeName = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                            val tempOut = File(context.cacheDir, "artifact_ext_${artifactId}_$safeName")
+                            try {
+                                zf.getInputStream(entry).use { input ->
+                                    FileOutputStream(tempOut).use { out -> input.copyTo(out) }
+                                }
+                                if (tempOut.length() > 0L) {
+                                    val mime = guessMimeType(safeName)
+                                    saved.add(saveFileToDownloads(context, tempOut, safeName, mime, artifactId))
+                                }
+                            } finally {
+                                tempOut.delete()
+                            }
+                        }
                     }
-                    zis.closeEntry()
-                    entry = zis.nextEntry
+                    true
                 }
-            }
+            }.getOrDefault(false)
+
             if (saved.isEmpty()) {
-                val safeZip = "${artifactName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.zip"
-                saved.add(saveFileToDownloads(context, zipFile, safeZip, "application/zip"))
+                val ext = if (isRealZip) ".zip" else ""
+                val rawName = artifactName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "build_artifact" }
+                val safeName = if (ext.isNotEmpty() && !rawName.lowercase().endsWith(".zip")) "$rawName$ext" else rawName
+                val mime = if (isRealZip) "application/zip" else guessMimeType(safeName)
+                saved.add(saveFileToDownloads(context, zipFile, safeName, mime, artifactId))
             }
             saved
         }
@@ -719,6 +839,7 @@ object ApkDownloadHelper {
         source: File,
         displayName: String,
         mimeType: String,
+        artifactId: Long,
     ): SavedApkResult {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
@@ -728,30 +849,50 @@ object ApkDownloadHelper {
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/GitNconnect")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: error("Could not create file in Downloads")
-            resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { input -> input.copyTo(out) }
-            } ?: error("Could not write to Downloads")
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            val uri: Uri = runCatching {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull() ?: run {
+                // Retry with generic binary MIME type if provider rejects extension-specific MIME
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            } ?: error("Could not create '$displayName' in Downloads")
+
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Could not open Downloads stream for '$displayName'")
+
+                val finishValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, finishValues, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+
             SavedApkResult(
                 fileName = displayName,
                 sizeBytes = source.length(),
                 uriString = uri.toString(),
                 savedLocationLabel = "Downloads/GitNconnect/$displayName",
+                mimeType = mimeType,
+                artifactId = artifactId,
             )
         } else {
-            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "GitNconnect")
-                .apply { mkdirs() }
+            val dir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                "GitNconnect",
+            ).apply { mkdirs() }
             val dest = File(dir, displayName)
             source.copyTo(dest, overwrite = true)
             SavedApkResult(
                 fileName = displayName,
                 sizeBytes = dest.length(),
                 uriString = Uri.fromFile(dest).toString(),
-                savedLocationLabel = "App Downloads/$displayName",
+                savedLocationLabel = "Downloads/GitNconnect/$displayName",
+                mimeType = mimeType,
+                artifactId = artifactId,
             )
         }
     }

@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedContent
@@ -51,11 +54,14 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
@@ -106,6 +112,7 @@ import com.example.github.GitHubRepo
 import com.example.github.GitHubWorkflow
 import com.example.github.GitHubWorkflowJob
 import com.example.github.GitHubWorkflowRun
+import com.example.github.SavedApkResult
 import com.example.ui.ActionsUiState
 import com.example.ui.theme.MonoTextStyle
 
@@ -448,46 +455,78 @@ fun ActionsScreen(
                                 )
                             }
 
-                            // Last downloaded APK card
-                            state.lastDownloadedApk?.let { apk ->
+                            // Last downloaded file card
+                            state.lastDownloadedApk?.let { savedFile ->
                                 item(key = "last_downloaded_apk") {
                                     Surface(
                                         color = MaterialTheme.colorScheme.primaryContainer,
                                         shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Row(
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    "APK Saved to Downloads",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                )
-                                                Text(
-                                                    "${apk.savedLocationLabel} (${formatBytes(apk.sizeBytes)})",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
-                                                )
-                                            }
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    runCatching {
-                                                        val share = Intent(Intent.ACTION_SEND).apply {
-                                                            type = "application/vnd.android.package-archive"
-                                                            putExtra(Intent.EXTRA_STREAM, Uri.parse(apk.uriString))
-                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                        }
-                                                        context.startActivity(Intent.createChooser(share, "Open or Share APK"))
-                                                    }
-                                                },
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             ) {
-                                                Text("Share")
+                                                Icon(
+                                                    Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        "Saved to Downloads",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    )
+                                                    Text(
+                                                        "${savedFile.fileName} • ${formatBytes(savedFile.sizeBytes)}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Button(
+                                                    onClick = { openDownloadedFile(context, savedFile, onNotify) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp),
+                                                ) {
+                                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Open")
+                                                }
+                                                FilledTonalButton(
+                                                    onClick = { shareDownloadedFile(context, savedFile, onNotify) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp),
+                                                ) {
+                                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Share")
+                                                }
+                                                IconButton(
+                                                    onClick = { openDownloadsFolder(context, onNotify) },
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.FolderOpen,
+                                                        contentDescription = "Open Downloads folder",
+                                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -656,10 +695,17 @@ fun ActionsScreen(
                                         jobs = state.jobsByRunId[run.id].orEmpty(),
                                         artifacts = state.artifactsByRunId[run.id].orEmpty(),
                                         downloadingArtifactId = state.downloadingArtifactId,
+                                        downloadProgressBytes = state.downloadProgressBytes,
+                                        downloadTotalBytes = state.downloadTotalBytes,
+                                        downloadedFilesByArtifactId = state.downloadedFilesByArtifactId,
+                                        downloadErrorByArtifactId = state.downloadErrorByArtifactId,
                                         onToggleExpand = { onToggleRunDetails(run.id) },
                                         onRerun = { onRerunWorkflow(run.id) },
                                         onCancel = { onCancelWorkflow(run.id) },
                                         onDownloadArtifact = onDownloadArtifact,
+                                        onOpenFile = { file -> openDownloadedFile(context, file, onNotify) },
+                                        onShareFile = { file -> shareDownloadedFile(context, file, onNotify) },
+                                        onOpenDownloads = { openDownloadsFolder(context, onNotify) },
                                         onOpenInBrowser = {
                                             runCatching {
                                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(run.htmlUrl)))
@@ -982,10 +1028,17 @@ private fun WorkflowRunCard(
     jobs: List<GitHubWorkflowJob>,
     artifacts: List<GitHubArtifact>,
     downloadingArtifactId: Long?,
+    downloadProgressBytes: Long,
+    downloadTotalBytes: Long,
+    downloadedFilesByArtifactId: Map<Long, List<SavedApkResult>>,
+    downloadErrorByArtifactId: Map<Long, String>,
     onToggleExpand: () -> Unit,
     onRerun: () -> Unit,
     onCancel: () -> Unit,
     onDownloadArtifact: (GitHubArtifact) -> Unit,
+    onOpenFile: (SavedApkResult) -> Unit,
+    onShareFile: (SavedApkResult) -> Unit,
+    onOpenDownloads: () -> Unit,
     onOpenInBrowser: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1045,11 +1098,30 @@ private fun WorkflowRunCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        "${run.headBranch} • ${run.headSha} • $statusLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "${run.headBranch} • ${run.headSha} • $statusLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor,
+                        )
+                        val activeArtifactsCount = artifacts.count { !it.expired }
+                        if (activeArtifactsCount > 0 && !isExpanded) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    "$activeArtifactsCount file${if (activeArtifactsCount == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    }
                 }
                 Icon(
                     imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -1075,63 +1147,184 @@ private fun WorkflowRunCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text("Loading steps & APK artifacts...", style = MaterialTheme.typography.bodySmall)
+                            Text("Loading steps & build files...", style = MaterialTheme.typography.bodySmall)
                         }
                     }
 
-                    // Artifacts (APK downloads!)
+                    // Artifacts (APK, EXE, DMG, IPA, ZIP, etc.)
                     if (artifacts.isNotEmpty()) {
-                        Text("APK Artifacts", style = MaterialTheme.typography.labelLarge)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Build Artifacts (${artifacts.size})", style = MaterialTheme.typography.labelLarge)
+                            TextButton(
+                                onClick = onOpenDownloads,
+                                modifier = Modifier.height(48.dp),
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Downloads")
+                            }
+                        }
                         artifacts.forEach { art ->
+                            val isDl = downloadingArtifactId == art.id
+                            val savedFiles = downloadedFilesByArtifactId[art.id].orEmpty()
+                            val artError = downloadErrorByArtifactId[art.id]
+                            val looksLikeAndroid = art.name.contains("apk", ignoreCase = true) ||
+                                art.name.contains("android", ignoreCase = true)
+
                             Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.Android,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            art.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            if (art.expired) "Expired" else formatBytes(art.sizeInBytes),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                                        )
-                                    }
-                                    val isDl = downloadingArtifactId == art.id
-                                    Button(
-                                        onClick = { onDownloadArtifact(art) },
-                                        enabled = !art.expired && !isDl,
-                                        modifier = Modifier.height(48.dp),
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        if (isDl) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        } else {
-                                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Icon(
+                                            if (looksLikeAndroid) Icons.Rounded.Android else Icons.Rounded.FolderZip,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                art.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                when {
+                                                    art.expired -> "Expired on GitHub"
+                                                    isDl && downloadTotalBytes > 0L -> "${formatBytes(downloadProgressBytes)} / ${formatBytes(downloadTotalBytes)}"
+                                                    isDl -> "Downloading ${formatBytes(downloadProgressBytes)}..."
+                                                    savedFiles.isNotEmpty() -> "Saved • ${formatBytes(art.sizeInBytes)}"
+                                                    else -> formatBytes(art.sizeInBytes)
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                            )
                                         }
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(if (isDl) "Saving..." else "Download APK")
+                                        Button(
+                                            onClick = { onDownloadArtifact(art) },
+                                            enabled = !art.expired && downloadingArtifactId == null,
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("download_artifact_${art.id}"),
+                                        ) {
+                                            if (isDl) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                )
+                                            } else {
+                                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            }
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                when {
+                                                    isDl -> "Saving..."
+                                                    savedFiles.isNotEmpty() -> "Again"
+                                                    else -> "Download"
+                                                },
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+
+                                    if (isDl) {
+                                        if (downloadTotalBytes > 0L) {
+                                            LinearProgressIndicator(
+                                                progress = {
+                                                    (downloadProgressBytes.toFloat() / downloadTotalBytes.toFloat()).coerceIn(0f, 1f)
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                        }
+                                    }
+
+                                    if (!artError.isNullOrBlank()) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.errorContainer,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                artError,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.padding(8.dp),
+                                            )
+                                        }
+                                    }
+
+                                    if (savedFiles.isNotEmpty()) {
+                                        savedFiles.forEach { file ->
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            file.fileName,
+                                                            style = MonoTextStyle,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        Text(
+                                                            file.savedLocationLabel,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                    TextButton(
+                                                        onClick = { onOpenFile(file) },
+                                                        modifier = Modifier.height(48.dp),
+                                                    ) {
+                                                        Text("Open")
+                                                    }
+                                                    IconButton(onClick = { onShareFile(file) }) {
+                                                        Icon(Icons.Rounded.Share, contentDescription = "Share ${file.fileName}")
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                    } else if (!isLoadingDetails && !run.isActive && run.conclusion == "success") {
+                        Text(
+                            "No downloadable artifacts were uploaded by this run.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
 
                     // Jobs & Steps
@@ -1220,6 +1413,55 @@ private fun WorkflowRunCard(
                 }
             }
         }
+    }
+}
+
+private fun openDownloadedFile(
+    context: Context,
+    file: SavedApkResult,
+    onNotify: (String) -> Unit,
+) {
+    val uri = Uri.parse(file.uriString)
+    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, file.mimeType)
+        clipData = ClipData.newRawUri(file.fileName, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val opened = runCatching {
+        context.startActivity(Intent.createChooser(viewIntent, "Open ${file.fileName}"))
+    }.isSuccess
+    if (!opened) {
+        shareDownloadedFile(context, file, onNotify)
+    }
+}
+
+private fun shareDownloadedFile(
+    context: Context,
+    file: SavedApkResult,
+    onNotify: (String) -> Unit,
+) {
+    val uri = Uri.parse(file.uriString)
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = file.mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(file.fileName, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching {
+        context.startActivity(Intent.createChooser(shareIntent, "Share ${file.fileName}"))
+    }.onFailure {
+        onNotify("Saved at ${file.savedLocationLabel}")
+    }
+}
+
+private fun openDownloadsFolder(
+    context: Context,
+    onNotify: (String) -> Unit,
+) {
+    runCatching {
+        context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+    }.onFailure {
+        onNotify("Open Files → Downloads/GitNconnect")
     }
 }
 

@@ -123,6 +123,10 @@ data class ActionsUiState(
     val artifactsByRunId: Map<Long, List<GitHubArtifact>> = emptyMap(),
     val loadingRunDetailsId: Long? = null,
     val downloadingArtifactId: Long? = null,
+    val downloadProgressBytes: Long = 0L,
+    val downloadTotalBytes: Long = 0L,
+    val downloadedFilesByArtifactId: Map<Long, List<SavedApkResult>> = emptyMap(),
+    val downloadErrorByArtifactId: Map<Long, String> = emptyMap(),
     val lastDownloadedApk: SavedApkResult? = null,
     val detectedProjectType: ApkProjectType = ApkProjectType.ANDROID_GRADLE,
     val isLoading: Boolean = false,
@@ -504,6 +508,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val firstErr = workflowsRes.exceptionOrNull()?.message ?: runsRes.exceptionOrNull()?.message
             val runs = runsRes.getOrDefault(emptyList())
+            val prevExpanded = _actionsState.value.expandedRunId
+            val autoExpandId = prevExpanded?.takeIf { id -> runs.any { it.id == id } }
+                ?: runs.firstOrNull { !it.isActive && it.conclusion == "success" }?.id
 
             _actionsState.update {
                 it.copy(
@@ -511,11 +518,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectedBranch = activeBranch,
                     workflows = workflowsRes.getOrDefault(emptyList()),
                     runs = runs,
+                    expandedRunId = autoExpandId,
                     detectedProjectType = projectType,
                     isLoading = false,
                     error = firstErr,
                 )
             }
+
+            // Pre-load artifacts for the 5 most recent completed runs so Download buttons appear immediately
+            val completedRuns = runs.filter { !it.isActive }.take(5)
+            for (run in completedRuns) {
+                val arts = repository.listRunArtifacts(owner, repoName, run.id).getOrNull()
+                if (arts != null) {
+                    _actionsState.update { state ->
+                        state.copy(artifactsByRunId = state.artifactsByRunId + (run.id to arts))
+                    }
+                }
+            }
+            if (autoExpandId != null && _actionsState.value.jobsByRunId[autoExpandId] == null) {
+                val jobs = repository.listRunJobs(owner, repoName, autoExpandId).getOrNull()
+                if (jobs != null) {
+                    _actionsState.update { state ->
+                        state.copy(jobsByRunId = state.jobsByRunId + (autoExpandId to jobs))
+                    }
+                }
+            }
+
             scheduleActionsPollingIfNeeded(repo, runs)
         }
     }
@@ -641,21 +669,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadArtifactApk(artifact: GitHubArtifact) {
+        val repo = _actionsState.value.selectedRepo
+        val owner = repo?.ownerLogin?.ifBlank { repo.fullName.substringBefore('/') }.orEmpty()
+        val repoName = repo?.name.orEmpty()
         viewModelScope.launch {
-            _actionsState.update { it.copy(downloadingArtifactId = artifact.id, error = null) }
-            repository.downloadAndSaveArtifact(artifact)
+            _actionsState.update {
+                it.copy(
+                    downloadingArtifactId = artifact.id,
+                    downloadProgressBytes = 0L,
+                    downloadTotalBytes = artifact.sizeInBytes,
+                    downloadErrorByArtifactId = it.downloadErrorByArtifactId - artifact.id,
+                    error = null,
+                )
+            }
+            repository.downloadAndSaveArtifact(
+                artifact = artifact,
+                fallbackOwner = owner,
+                fallbackRepo = repoName,
+                onProgress = { read, total ->
+                    _actionsState.update { state ->
+                        if (state.downloadingArtifactId == artifact.id) {
+                            state.copy(downloadProgressBytes = read, downloadTotalBytes = total)
+                        } else {
+                            state
+                        }
+                    }
+                },
+            )
                 .onSuccess { savedList ->
                     val first = savedList.firstOrNull()
-                    _actionsState.update { it.copy(lastDownloadedApk = first) }
-                    val label = first?.savedLocationLabel ?: artifact.name
-                    emitMessage("Saved to $label")
+                    _actionsState.update { state ->
+                        state.copy(
+                            lastDownloadedApk = first,
+                            downloadedFilesByArtifactId = state.downloadedFilesByArtifactId + (artifact.id to savedList),
+                            downloadErrorByArtifactId = state.downloadErrorByArtifactId - artifact.id,
+                        )
+                    }
+                    val label = if (savedList.size > 1) {
+                        "Saved ${savedList.size} files to Downloads/GitNconnect"
+                    } else {
+                        "Saved to ${first?.savedLocationLabel ?: "Downloads/GitNconnect"}"
+                    }
+                    emitMessage(label)
                 }
                 .onFailure { err ->
-                    val msg = err.message ?: "Failed to download APK"
-                    _actionsState.update { it.copy(error = msg) }
+                    val msg = err.message ?: "Failed to download artifact"
+                    _actionsState.update { state ->
+                        state.copy(
+                            error = msg,
+                            downloadErrorByArtifactId = state.downloadErrorByArtifactId + (artifact.id to msg),
+                        )
+                    }
                     emitMessage(msg)
                 }
-            _actionsState.update { it.copy(downloadingArtifactId = null) }
+            _actionsState.update {
+                it.copy(
+                    downloadingArtifactId = null,
+                    downloadProgressBytes = 0L,
+                    downloadTotalBytes = 0L,
+                )
+            }
         }
     }
 

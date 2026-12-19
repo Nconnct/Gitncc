@@ -255,6 +255,25 @@ class GitNconnectUnitTest {
             "android.yml",
             com.example.ai.WorkflowAiEngine.sanitizeWorkflowFileName(".github/workflows/android.yml"),
         )
+
+        assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("outputs/apk/app-debug.apk"))
+        assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("dist/setup.exe"))
+        assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("release/MyApp.dmg"))
+        assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("ios/MyApp.ipa"))
+        assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("linux/MyApp.AppImage"))
+        assertFalse(com.example.github.ApkDownloadHelper.isExtractableBuildFile("README.md"))
+        assertEquals(
+            "application/vnd.android.package-archive",
+            com.example.github.ApkDownloadHelper.guessMimeType("app-debug.apk"),
+        )
+        assertEquals(
+            "application/zip",
+            com.example.github.ApkDownloadHelper.guessMimeType("web-dist.zip"),
+        )
+        assertEquals(
+            "application/octet-stream",
+            com.example.github.ApkDownloadHelper.guessMimeType("MyApp.exe"),
+        )
     }
 
     private fun buildTestGgufHeader(

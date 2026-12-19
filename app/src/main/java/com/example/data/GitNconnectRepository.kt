@@ -415,13 +415,32 @@ class GitNconnectRepository(private val context: Context) {
         )
     }
 
-    suspend fun downloadAndSaveArtifact(artifact: GitHubArtifact): Result<List<SavedApkResult>> {
+    suspend fun downloadAndSaveArtifact(
+        artifact: GitHubArtifact,
+        fallbackOwner: String = "",
+        fallbackRepo: String = "",
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): Result<List<SavedApkResult>> {
         val token = vault.getSecret(KEY_GITHUB_TOKEN)
         if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
         val tempZip = File(context.cacheDir, "gh_artifact_${artifact.id}.zip")
-        return githubActions.downloadArtifactZip(token, artifact.archiveDownloadUrl, tempZip).fold(
+        return githubActions.downloadArtifactZip(
+            token = token,
+            archiveDownloadUrl = artifact.archiveDownloadUrl,
+            destZipFile = tempZip,
+            expectedSizeBytes = artifact.sizeInBytes,
+            fallbackOwner = fallbackOwner,
+            fallbackRepo = fallbackRepo,
+            artifactId = artifact.id,
+            onProgress = onProgress,
+        ).fold(
             onSuccess = { zip ->
-                val extracted = ApkDownloadHelper.extractAndSaveToDownloads(context, zip, artifact.name)
+                val extracted = ApkDownloadHelper.extractAndSaveToDownloads(
+                    context = context,
+                    zipFile = zip,
+                    artifactName = artifact.name,
+                    artifactId = artifact.id,
+                )
                 zip.delete()
                 extracted
             },
