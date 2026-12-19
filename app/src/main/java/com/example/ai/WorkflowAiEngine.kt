@@ -1,7 +1,9 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
@@ -54,7 +56,9 @@ data class GeneratedWorkflowResult(
  * Its sole job is to inspect a repository's file tree + key manifest files
  * and emit a valid, ready-to-push GitHub Actions `.yml` workflow file.
  */
-class WorkflowAiEngine {
+class WorkflowAiEngine(
+    private val context: Context? = null,
+) {
     private val json = Json { ignoreUnknownKeys = true }
 
     private val responseSchema = Schema.obj(
@@ -90,8 +94,12 @@ class WorkflowAiEngine {
         )
     }
 
-    private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
+    private fun createModel(
+        firebaseApp: FirebaseApp,
+        modelName: String,
+        level: ThinkingLevel,
+    ): GenerativeModel =
+        Firebase.ai(app = firebaseApp).generativeModel(
             modelName = modelName,
             systemInstruction = systemPrompt,
             generationConfig = generationConfig {
@@ -104,13 +112,23 @@ class WorkflowAiEngine {
             },
         )
 
-    private val primaryModel by lazy {
-        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400.
-        createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
-    }
+    @Volatile
+    private var cachedModels: Pair<GenerativeModel, GenerativeModel>? = null
 
-    private val fallbackModel by lazy {
-        createModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    private fun getOrCreateModels(): Pair<GenerativeModel, GenerativeModel> {
+        val firebaseApp = if (context != null) {
+            ensureFirebaseAndAppCheck(context).getOrThrow()
+        } else {
+            FirebaseApp.getInstance()
+        }
+        cachedModels?.let { return it }
+        synchronized(this) {
+            cachedModels?.let { return it }
+            // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400.
+            val primary = createModel(firebaseApp, "gemini-4-hydrogen", ThinkingLevel.LOW)
+            val fallback = createModel(firebaseApp, "gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
+            return (primary to fallback).also { cachedModels = it }
+        }
     }
 
     suspend fun generateWorkflow(
@@ -213,6 +231,7 @@ class WorkflowAiEngine {
     }
 
     private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
+        val (primaryModel, fallbackModel) = getOrCreateModels()
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {

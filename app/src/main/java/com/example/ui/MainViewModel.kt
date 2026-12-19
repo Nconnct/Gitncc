@@ -142,7 +142,7 @@ data class ActionsUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = GitNconnectRepository(application)
-    private val workflowAiEngine by lazy { WorkflowAiEngine() }
+    private val workflowAiEngine by lazy { WorkflowAiEngine(application.applicationContext) }
 
     val repositories: StateFlow<List<RepositoryEntity>> = repository.repositories
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
