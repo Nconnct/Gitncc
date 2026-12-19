@@ -30,7 +30,14 @@ class ExampleRobolectricTest {
   fun `firebase options and app initialization are idempotent`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val options = FirebaseOptions.fromResource(context)
-    assertNotNull("FirebaseOptions.fromResource returned null", options)
+    if (options == null) {
+      // CI builds that do not include app/google-services.json should fail gracefully with a clear message.
+      val result = ensureFirebaseAndAppCheck(context)
+      assertTrue("Expected failure when google-services.json resources are missing", result.isFailure)
+      val message = result.exceptionOrNull()?.message.orEmpty()
+      assertTrue("Expected actionable message mentioning google-services.json, got: $message", message.contains("google-services.json"))
+      return
+    }
 
     val firstApp = ensureFirebaseAndAppCheck(context).getOrThrow()
     val secondApp = ensureFirebaseAndAppCheck(context).getOrThrow()
