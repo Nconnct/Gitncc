@@ -9,6 +9,9 @@ data object RepositoriesRoute
 data object GitHubRoute
 
 @Serializable
+data object ActionsRoute
+
+@Serializable
 data class RepoWorkspaceRoute(val repoId: String)
 
 @Serializable

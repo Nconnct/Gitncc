@@ -71,7 +71,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -96,6 +99,7 @@ fun GitHubScreen(
     resolveFolderName: (Uri) -> String,
     onSignInToken: (String) -> Unit,
     onStartDeviceFlow: (String) -> Unit,
+    onCheckDeviceFlowNow: () -> Unit = {},
     onCancelDeviceFlow: () -> Unit,
     onSignOut: () -> Unit,
     onRefreshRepos: () -> Unit,
@@ -206,6 +210,7 @@ fun GitHubScreen(
                             githubState = githubState,
                             onSignInToken = onSignInToken,
                             onStartDeviceFlow = onStartDeviceFlow,
+                            onCheckDeviceFlowNow = onCheckDeviceFlowNow,
                             onCancelDeviceFlow = onCancelDeviceFlow,
                             hasClientSecret = hasClientSecret,
                             buildAuthorizeUrl = buildAuthorizeUrl,
@@ -237,6 +242,54 @@ fun GitHubScreen(
                                         onClick = { filterMode = key },
                                         label = { Text(label) },
                                     )
+                                }
+                            }
+
+                            val needsScopeReconnect = remember(settings.githubScopes, settings.githubOAuthClientId) {
+                                !com.example.github.GitHubApiClient.isGitHubAppClientId(settings.githubOAuthClientId) &&
+                                    settings.githubScopes.isNotBlank() &&
+                                    !com.example.github.GitHubApiClient.hasRequiredRepoScope(settings.githubScopes)
+                            }
+                            if (needsScopeReconnect) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 10.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Warning,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                "Reconnect to Enable Create Repo & APK Actions",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                        }
+                                        Text(
+                                            "Your current GitHub sign-in has read-only public access. Sign out and sign in again to grant 'repo' and 'workflow' permissions.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                        Button(
+                                            onClick = onSignOut,
+                                            modifier = Modifier.height(48.dp),
+                                        ) {
+                                            Text("Sign Out & Reconnect")
+                                        }
+                                    }
                                 }
                             }
 
@@ -328,6 +381,7 @@ fun GitHubSignInCard(
     githubState: GitHubUiState,
     onSignInToken: (String) -> Unit,
     onStartDeviceFlow: (String) -> Unit,
+    onCheckDeviceFlowNow: () -> Unit = {},
     onCancelDeviceFlow: () -> Unit,
     modifier: Modifier = Modifier,
     hasClientSecret: Boolean = false,
@@ -340,13 +394,18 @@ fun GitHubSignInCard(
         mutableStateOf(savedClientId.ifBlank { "Ov23li8xnwUGGsyZKu4L" })
     }
     var showFallbackOptions by remember { mutableStateOf(false) }
+    var lastOpenedDeviceCode by rememberSaveable { mutableStateOf("") }
 
-    // Automatically copy code and open GitHub Verify Session Custom Tab when Device Flow code arrives
+    // Automatically copy code and open GitHub Custom Tab ONCE per generated device code
+    // (never re-launch Chrome when user presses Back to return to GitNconnect).
     LaunchedEffect(githubState.activeDeviceCode?.deviceCode) {
         val active = githubState.activeDeviceCode ?: return@LaunchedEffect
-        clipboard.setText(AnnotatedString(active.userCode))
-        runCatching {
-            launchCustomTab(context, active.verificationUri)
+        if (lastOpenedDeviceCode != active.deviceCode) {
+            lastOpenedDeviceCode = active.deviceCode
+            clipboard.setText(AnnotatedString(active.userCode))
+            runCatching {
+                launchCustomTab(context, active.verificationUri)
+            }
         }
     }
 
@@ -382,19 +441,46 @@ fun GitHubSignInCard(
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Code copied to clipboard! Paste in GitHub & tap Continue:", style = MaterialTheme.typography.labelMedium)
                             Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (githubState.deviceFlowStatusText.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    Text(
+                                        githubState.deviceFlowStatusText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 Button(
+                                    onClick = onCheckDeviceFlowNow,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("github_check_login_now_button"),
+                                ) { Text("Check Login") }
+                                FilledTonalButton(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(activeCode.userCode))
                                         launchCustomTab(context, activeCode.verificationUri)
                                     },
-                                    modifier = Modifier.height(48.dp),
-                                ) { Text("Copy & Open GitHub") }
-                                TextButton(
-                                    onClick = onCancelDeviceFlow,
-                                    modifier = Modifier.height(48.dp),
-                                ) { Text("Cancel") }
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp),
+                                ) { Text("Re-open") }
                             }
+                            TextButton(
+                                onClick = onCancelDeviceFlow,
+                                modifier = Modifier
+                                    .align(Alignment.End)
+                                    .height(48.dp),
+                            ) { Text("Cancel") }
                         }
                     }
                 } else if (hasClientSecret) {

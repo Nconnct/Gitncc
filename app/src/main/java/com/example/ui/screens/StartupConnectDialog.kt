@@ -59,6 +59,7 @@ fun StartupConnectSheet(
     resolveFolderName: (Uri) -> String,
     onSignInToken: (String) -> Unit,
     onStartDeviceFlow: (String) -> Unit,
+    onCheckDeviceFlowNow: () -> Unit = {},
     onCancelDeviceFlow: () -> Unit,
     onSelectFolderAndConnectGitHubRepo: (
         ghRepo: GitHubRepo,
@@ -155,6 +156,7 @@ fun StartupConnectSheet(
                     githubState = githubState,
                     onSignInToken = onSignInToken,
                     onStartDeviceFlow = onStartDeviceFlow,
+                    onCheckDeviceFlowNow = onCheckDeviceFlowNow,
                     onCancelDeviceFlow = onCancelDeviceFlow,
                     hasClientSecret = hasClientSecret,
                     buildAuthorizeUrl = buildAuthorizeUrl,

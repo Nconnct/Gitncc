@@ -1,9 +1,10 @@
 <resources>
     <string name="app_name">GitNconnect</string>
     <string name="quick_tile_label">Sync Repos</string>
-    <string name="nav_repositories">Repositories</string>
+    <string name="nav_repositories">Repos</string>
     <string name="nav_github">GitHub</string>
-    <string name="nav_ai_studio">AI Studio</string>
+    <string name="nav_actions">Actions</string>
+    <string name="nav_ai_studio">AI</string>
     <string name="nav_settings">Settings</string>
     <string name="action_clone_repo">Clone Remote</string>
     <string name="action_init_repo">New Local Repo</string>

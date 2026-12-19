@@ -31,7 +31,17 @@ data class UserSettings(
     val githubLogin: String = "",
     val githubDisplayName: String = "",
     val githubAvatarUrl: String = "",
+    val githubScopes: String = "",
     val hasCompletedStartupWizard: Boolean = false,
+)
+
+data class PendingDeviceFlowRecord(
+    val clientId: String,
+    val deviceCode: String,
+    val userCode: String,
+    val verificationUri: String,
+    val expiresAtMs: Long,
+    val intervalSeconds: Int,
 )
 
 class AppPreferences(private val context: Context) {
@@ -48,7 +58,14 @@ class AppPreferences(private val context: Context) {
         val GITHUB_LOGIN = stringPreferencesKey("github_login")
         val GITHUB_DISPLAY_NAME = stringPreferencesKey("github_display_name")
         val GITHUB_AVATAR_URL = stringPreferencesKey("github_avatar_url")
+        val GITHUB_SCOPES = stringPreferencesKey("github_oauth_scopes")
         val STARTUP_WIZARD_DONE = booleanPreferencesKey("startup_wizard_done")
+        val PENDING_DF_CLIENT_ID = stringPreferencesKey("pending_df_client_id")
+        val PENDING_DF_DEVICE_CODE = stringPreferencesKey("pending_df_device_code")
+        val PENDING_DF_USER_CODE = stringPreferencesKey("pending_df_user_code")
+        val PENDING_DF_VERIFY_URI = stringPreferencesKey("pending_df_verify_uri")
+        val PENDING_DF_EXPIRES_AT = androidx.datastore.preferences.core.longPreferencesKey("pending_df_expires_at")
+        val PENDING_DF_INTERVAL = androidx.datastore.preferences.core.intPreferencesKey("pending_df_interval")
     }
 
     val settings: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -67,8 +84,48 @@ class AppPreferences(private val context: Context) {
             githubLogin = prefs[Keys.GITHUB_LOGIN] ?: "",
             githubDisplayName = prefs[Keys.GITHUB_DISPLAY_NAME] ?: "",
             githubAvatarUrl = prefs[Keys.GITHUB_AVATAR_URL] ?: "",
+            githubScopes = prefs[Keys.GITHUB_SCOPES] ?: "",
             hasCompletedStartupWizard = prefs[Keys.STARTUP_WIZARD_DONE] ?: false,
         )
+    }
+
+    val pendingDeviceFlow: Flow<PendingDeviceFlowRecord?> = context.dataStore.data.map { prefs ->
+        val deviceCode = prefs[Keys.PENDING_DF_DEVICE_CODE].orEmpty()
+        val expiresAt = prefs[Keys.PENDING_DF_EXPIRES_AT] ?: 0L
+        if (deviceCode.isBlank() || expiresAt <= System.currentTimeMillis()) {
+            null
+        } else {
+            PendingDeviceFlowRecord(
+                clientId = prefs[Keys.PENDING_DF_CLIENT_ID] ?: DEFAULT_GITHUB_OAUTH_CLIENT_ID,
+                deviceCode = deviceCode,
+                userCode = prefs[Keys.PENDING_DF_USER_CODE].orEmpty(),
+                verificationUri = prefs[Keys.PENDING_DF_VERIFY_URI] ?: "https://github.com/login/device",
+                expiresAtMs = expiresAt,
+                intervalSeconds = prefs[Keys.PENDING_DF_INTERVAL] ?: 5,
+            )
+        }
+    }
+
+    suspend fun savePendingDeviceFlow(record: PendingDeviceFlowRecord) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PENDING_DF_CLIENT_ID] = record.clientId
+            prefs[Keys.PENDING_DF_DEVICE_CODE] = record.deviceCode
+            prefs[Keys.PENDING_DF_USER_CODE] = record.userCode
+            prefs[Keys.PENDING_DF_VERIFY_URI] = record.verificationUri
+            prefs[Keys.PENDING_DF_EXPIRES_AT] = record.expiresAtMs
+            prefs[Keys.PENDING_DF_INTERVAL] = record.intervalSeconds
+        }
+    }
+
+    suspend fun clearPendingDeviceFlow() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.PENDING_DF_CLIENT_ID)
+            prefs.remove(Keys.PENDING_DF_DEVICE_CODE)
+            prefs.remove(Keys.PENDING_DF_USER_CODE)
+            prefs.remove(Keys.PENDING_DF_VERIFY_URI)
+            prefs.remove(Keys.PENDING_DF_EXPIRES_AT)
+            prefs.remove(Keys.PENDING_DF_INTERVAL)
+        }
     }
 
     suspend fun updateAuthor(name: String, email: String) {
@@ -115,13 +172,21 @@ class AppPreferences(private val context: Context) {
         displayName: String,
         email: String,
         avatarUrl: String,
+        scopes: String = "",
     ) {
         context.dataStore.edit { prefs ->
             prefs[Keys.GITHUB_LOGIN] = login
             prefs[Keys.GITHUB_DISPLAY_NAME] = displayName
             prefs[Keys.GITHUB_AVATAR_URL] = avatarUrl
+            prefs[Keys.GITHUB_SCOPES] = scopes
             if (displayName.isNotBlank()) prefs[Keys.AUTHOR_NAME] = displayName
             if (email.isNotBlank()) prefs[Keys.AUTHOR_EMAIL] = email
+        }
+    }
+
+    suspend fun saveGitHubScopes(scopes: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_SCOPES] = scopes
         }
     }
 
@@ -130,6 +195,7 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.GITHUB_LOGIN] = ""
             prefs[Keys.GITHUB_DISPLAY_NAME] = ""
             prefs[Keys.GITHUB_AVATAR_URL] = ""
+            prefs[Keys.GITHUB_SCOPES] = ""
         }
     }
 

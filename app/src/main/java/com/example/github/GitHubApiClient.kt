@@ -26,6 +26,7 @@ data class GitHubUser(
     val avatarUrl: String = "",
     val publicRepos: Int = 0,
     val privateRepos: Int = 0,
+    val grantedScopes: String = "",
 )
 
 @Serializable
@@ -52,6 +53,14 @@ data class GitHubDeviceCode(
     val intervalSeconds: Int,
 )
 
+sealed class DevicePollResult {
+    data class Authorized(val accessToken: String) : DevicePollResult()
+    data object Pending : DevicePollResult()
+    data class SlowDown(val intervalSeconds: Int) : DevicePollResult()
+    data class TransientError(val message: String) : DevicePollResult()
+    data class FatalError(val message: String) : DevicePollResult()
+}
+
 class GitHubApiClient {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = OkHttpClient.Builder()
@@ -74,6 +83,7 @@ class GitHubApiClient {
                 if (!resp.isSuccessful) {
                     error("GitHub auth failed (HTTP ${resp.code}): ${extractMessage(body)}")
                 }
+                val scopesHeader = resp.header("X-OAuth-Scopes").orEmpty().trim()
                 val obj = json.parseToJsonElement(body).jsonObject
                 val login = obj["login"]?.jsonPrimitive?.contentOrNull
                     ?: error("Invalid GitHub user response")
@@ -89,6 +99,7 @@ class GitHubApiClient {
                     avatarUrl = obj["avatar_url"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                     publicRepos = obj["public_repos"]?.jsonPrimitive?.intOrNull ?: 0,
                     privateRepos = obj["total_private_repos"]?.jsonPrimitive?.intOrNull ?: 0,
+                    grantedScopes = scopesHeader,
                 )
             }
         }
@@ -185,7 +196,13 @@ class GitHubApiClient {
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("Failed to create repository (HTTP ${resp.code}): ${extractMessage(body)}")
+                    val scopesHeader = resp.header("X-OAuth-Scopes").orEmpty()
+                    val msg = if ((resp.code == 404 || resp.code == 403) && !scopesHeader.contains("repo")) {
+                        "Your GitHub sign-in is missing the 'repo' permission. Please sign out and sign in again to allow creating repositories & running Actions."
+                    } else {
+                        "Failed to create repository (HTTP ${resp.code}): ${extractMessage(body)}"
+                    }
+                    error(msg)
                 }
                 val obj = json.parseToJsonElement(body).jsonObject
                 val owner = obj["owner"]?.jsonObject?.get("login")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -212,8 +229,10 @@ class GitHubApiClient {
             val cleanId = clientId.trim()
             val formBuilder = FormBody.Builder()
                 .add("client_id", cleanId)
-            if (!cleanId.startsWith("Ov23li")) {
-                formBuilder.add("scope", "repo read:user user:email")
+            // OAuth Apps (including newer Ov23li... IDs) require explicit scopes.
+            // Only GitHub Apps (Iv1. / Iv23li...) define permissions on GitHub instead of OAuth scopes.
+            if (!isGitHubAppClientId(cleanId)) {
+                formBuilder.add("scope", DEFAULT_OAUTH_SCOPES)
             }
             val form = formBuilder.build()
             val req = Request.Builder()
@@ -223,7 +242,7 @@ class GitHubApiClient {
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("Device code request failed (HTTP ${resp.code})")
+                if (!resp.isSuccessful) error("Device code request failed (HTTP ${resp.code}): ${extractMessage(body)}")
                 val obj = json.parseToJsonElement(body).jsonObject
                 GitHubDeviceCode(
                     deviceCode = obj["device_code"]?.jsonPrimitive?.contentOrNull
@@ -239,9 +258,9 @@ class GitHubApiClient {
         }
     }
 
-    suspend fun pollDeviceAccessToken(clientId: String, deviceCode: String): Result<String?> =
+    suspend fun pollDeviceAccessToken(clientId: String, deviceCode: String): DevicePollResult =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val form = FormBody.Builder()
                     .add("client_id", clientId.trim())
                     .add("device_code", deviceCode)
@@ -254,16 +273,38 @@ class GitHubApiClient {
                     .build()
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error("Token poll failed (HTTP ${resp.code})")
+                    if (resp.code >= 500 || resp.code == 429) {
+                        return@withContext DevicePollResult.TransientError("GitHub busy (HTTP ${resp.code})")
+                    }
+                    if (!resp.isSuccessful) {
+                        return@withContext DevicePollResult.TransientError("Poll failed (HTTP ${resp.code})")
+                    }
                     val obj = json.parseToJsonElement(body).jsonObject
                     val token = obj["access_token"]?.jsonPrimitive?.contentOrNull
-                    if (!token.isNullOrBlank()) return@runCatching token
-                    val err = obj["error"]?.jsonPrimitive?.contentOrNull
-                    if (err == "authorization_pending" || err == "slow_down") {
-                        return@runCatching null
+                    if (!token.isNullOrBlank()) {
+                        return@withContext DevicePollResult.Authorized(token)
                     }
-                    error(obj["error_description"]?.jsonPrimitive?.contentOrNull ?: err ?: "Authorization failed")
+                    val err = obj["error"]?.jsonPrimitive?.contentOrNull
+                    when (err) {
+                        "authorization_pending" -> DevicePollResult.Pending
+                        "slow_down" -> {
+                            val nextInterval = obj["interval"]?.jsonPrimitive?.intOrNull ?: 10
+                            DevicePollResult.SlowDown(nextInterval.coerceAtLeast(6))
+                        }
+                        "expired_token", "access_denied", "incorrect_device_code", "incorrect_client_credentials", "device_flow_disabled" -> {
+                            DevicePollResult.FatalError(
+                                obj["error_description"]?.jsonPrimitive?.contentOrNull ?: err,
+                            )
+                        }
+                        else -> DevicePollResult.TransientError(
+                            obj["error_description"]?.jsonPrimitive?.contentOrNull ?: err ?: "Waiting for authorization...",
+                        )
+                    }
                 }
+            } catch (e: Exception) {
+                // Network drops / timeouts frequently happen while Chrome Custom Tab is foregrounded.
+                // Never abort the device flow on transient I/O errors.
+                DevicePollResult.TransientError(e.message ?: "Network paused while waiting")
             }
         }
 
@@ -302,10 +343,23 @@ class GitHubApiClient {
     private fun extractMessage(body: String): String {
         return runCatching {
             json.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.contentOrNull
-        }.getOrNull() ?: body.take(120)
+        }.getOrNull() ?: body.take(160)
     }
 
     companion object {
+        const val DEFAULT_OAUTH_SCOPES = "repo workflow read:user user:email"
+
+        fun isGitHubAppClientId(clientId: String): Boolean {
+            val id = clientId.trim()
+            return id.startsWith("Iv1.") || id.startsWith("Iv23")
+        }
+
+        fun hasRequiredRepoScope(scopesHeader: String): Boolean {
+            val tokens = scopesHeader.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return false
+            return tokens.contains("repo") || tokens.contains("public_repo")
+        }
+
         fun buildAuthorizeUrl(
             clientId: String,
             state: String,
@@ -318,8 +372,8 @@ class GitHubApiClient {
                 append("?client_id=").append(encode(cleanId))
                 append("&redirect_uri=").append(encode(redirectUri))
                 append("&state=").append(encode(state))
-                if (!cleanId.startsWith("Ov23li")) {
-                    append("&scope=").append(encode("repo read:user user:email"))
+                if (!isGitHubAppClientId(cleanId)) {
+                    append("&scope=").append(encode(DEFAULT_OAUTH_SCOPES))
                 }
             }
         }

@@ -30,13 +30,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -67,11 +70,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.data.local.ThemeMode
 import com.example.ui.MainViewModel
+import com.example.ui.navigation.ActionsRoute
 import com.example.ui.navigation.AiStudioRoute
 import com.example.ui.navigation.GitHubRoute
 import com.example.ui.navigation.RepoWorkspaceRoute
 import com.example.ui.navigation.RepositoriesRoute
 import com.example.ui.navigation.SettingsRoute
+import com.example.ui.screens.ActionsScreen
 import com.example.ui.screens.AiStudioScreen
 import com.example.ui.screens.GitHubScreen
 import com.example.ui.screens.RepoWorkspaceScreen
@@ -127,6 +132,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         intent.data?.let { viewModel.handleOAuthDeepLink(it) }
     }
+
+    override fun onResume() {
+        super.onResume()
+        // Immediately check GitHub device-flow authorization when user presses Back from Chrome Custom Tab
+        viewModel.pollDeviceFlowImmediately()
+    }
 }
 
 @Composable
@@ -145,6 +156,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
     val githubState by viewModel.githubState.collectAsStateWithLifecycle()
+    val actionsState by viewModel.actionsState.collectAsStateWithLifecycle()
     val isCloning by viewModel.isCloningOrCreating.collectAsStateWithLifecycle()
     val cloneProgress by viewModel.cloneProgress.collectAsStateWithLifecycle()
 
@@ -161,6 +173,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
     val showBottomBar = destination?.hasRoute<RepoWorkspaceRoute>() != true
     val isRepos = destination?.hasRoute<RepositoriesRoute>() == true
     val isGitHub = destination?.hasRoute<GitHubRoute>() == true
+    val isActions = destination?.hasRoute<ActionsRoute>() == true
     val isAi = destination?.hasRoute<AiStudioRoute>() == true
     val isSettings = destination?.hasRoute<SettingsRoute>() == true
 
@@ -195,7 +208,14 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_repositories),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_repositories)) },
+                            label = {
+                                Text(
+                                    stringResource(R.string.nav_repositories),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                             modifier = Modifier.testTag("nav_repositories"),
                         )
 
@@ -208,8 +228,35 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_github),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_github)) },
+                            label = {
+                                Text(
+                                    stringResource(R.string.nav_github),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                             modifier = Modifier.testTag("nav_github"),
+                        )
+
+                        NavigationBarItem(
+                            selected = isActions,
+                            onClick = { navigateTopLevel(ActionsRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isActions) Icons.Rounded.Build else Icons.Outlined.Build,
+                                    contentDescription = stringResource(R.string.nav_actions),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    stringResource(R.string.nav_actions),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            modifier = Modifier.testTag("nav_actions"),
                         )
 
                         NavigationBarItem(
@@ -221,7 +268,14 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_ai_studio),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_ai_studio)) },
+                            label = {
+                                Text(
+                                    stringResource(R.string.nav_ai_studio),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                             modifier = Modifier.testTag("nav_ai_studio"),
                         )
 
@@ -234,7 +288,14 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_settings),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_settings)) },
+                            label = {
+                                Text(
+                                    stringResource(R.string.nav_settings),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                             modifier = Modifier.testTag("nav_settings"),
                         )
                     }
@@ -262,7 +323,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_repositories),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_repositories)) },
+                            label = { Text(stringResource(R.string.nav_repositories), maxLines = 1) },
                             modifier = Modifier.testTag("nav_repositories"),
                         )
                         NavigationRailItem(
@@ -274,8 +335,20 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_github),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_github)) },
+                            label = { Text(stringResource(R.string.nav_github), maxLines = 1) },
                             modifier = Modifier.testTag("nav_github"),
+                        )
+                        NavigationRailItem(
+                            selected = isActions,
+                            onClick = { navigateTopLevel(ActionsRoute) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (isActions) Icons.Rounded.Build else Icons.Outlined.Build,
+                                    contentDescription = stringResource(R.string.nav_actions),
+                                )
+                            },
+                            label = { Text(stringResource(R.string.nav_actions), maxLines = 1) },
+                            modifier = Modifier.testTag("nav_actions"),
                         )
                         NavigationRailItem(
                             selected = isAi,
@@ -286,7 +359,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_ai_studio),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_ai_studio)) },
+                            label = { Text(stringResource(R.string.nav_ai_studio), maxLines = 1) },
                             modifier = Modifier.testTag("nav_ai_studio"),
                         )
                         NavigationRailItem(
@@ -298,7 +371,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                                     contentDescription = stringResource(R.string.nav_settings),
                                 )
                             },
-                            label = { Text(stringResource(R.string.nav_settings)) },
+                            label = { Text(stringResource(R.string.nav_settings), maxLines = 1) },
                             modifier = Modifier.testTag("nav_settings"),
                         )
                         Spacer(Modifier.weight(1f))
@@ -384,6 +457,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     resolveFolderName = viewModel::resolveFolderName,
                     onSignInToken = viewModel::signInWithGitHubToken,
                     onStartDeviceFlow = viewModel::startGitHubDeviceFlow,
+                    onCheckDeviceFlowNow = viewModel::pollDeviceFlowImmediately,
                     onCancelDeviceFlow = viewModel::cancelGitHubDeviceFlow,
                     onSignOut = viewModel::signOutGitHub,
                     onRefreshRepos = viewModel::refreshGitHubRepos,
@@ -421,6 +495,28 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     },
                     hasClientSecret = viewModel.hasGitHubClientSecret(),
                     buildAuthorizeUrl = viewModel::buildGitHubAuthorizeUrl,
+                )
+            }
+
+            composable<ActionsRoute> {
+                ActionsScreen(
+                    settings = settings,
+                    repos = githubState.repos,
+                    state = actionsState,
+                    onSelectRepo = viewModel::selectActionsRepo,
+                    onSelectBranch = viewModel::selectActionsBranch,
+                    onRefresh = { viewModel.refreshActionsData() },
+                    onTriggerBuild = viewModel::triggerApkBuild,
+                    onAddApkWorkflow = viewModel::addApkWorkflowToRepo,
+                    onToggleRunDetails = viewModel::toggleRunDetails,
+                    onRerunWorkflow = viewModel::rerunActionsWorkflow,
+                    onCancelWorkflow = viewModel::cancelActionsWorkflow,
+                    onDownloadArtifact = viewModel::downloadArtifactApk,
+                    onOpenGitHubTab = { navigateTopLevel(GitHubRoute) },
+                    onReconnectGitHub = {
+                        viewModel.signOutGitHub()
+                        navigateTopLevel(GitHubRoute)
+                    },
                 )
             }
 
@@ -528,6 +624,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
             resolveFolderName = viewModel::resolveFolderName,
             onSignInToken = viewModel::signInWithGitHubToken,
             onStartDeviceFlow = viewModel::startGitHubDeviceFlow,
+            onCheckDeviceFlowNow = viewModel::pollDeviceFlowImmediately,
             onCancelDeviceFlow = viewModel::cancelGitHubDeviceFlow,
             onSelectFolderAndConnectGitHubRepo = { ghRepo, folderUri, autoSync ->
                 manualStartupOpen = false

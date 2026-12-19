@@ -19,9 +19,17 @@ import com.example.git.GitBranchInfo
 import com.example.git.GitCommitInfo
 import com.example.git.GitStatusSummary
 import com.example.git.RepoFileEntry
+import com.example.data.local.PendingDeviceFlowRecord
+import com.example.github.ApkProjectType
+import com.example.github.DevicePollResult
 import com.example.github.GitHubApiClient
+import com.example.github.GitHubArtifact
 import com.example.github.GitHubDeviceCode
 import com.example.github.GitHubRepo
+import com.example.github.GitHubWorkflow
+import com.example.github.GitHubWorkflowJob
+import com.example.github.GitHubWorkflowRun
+import com.example.github.SavedApkResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -87,6 +95,25 @@ data class GitHubUiState(
     val error: String? = null,
     val activeDeviceCode: GitHubDeviceCode? = null,
     val isPollingDeviceFlow: Boolean = false,
+    val deviceFlowStatusText: String = "",
+)
+
+data class ActionsUiState(
+    val selectedRepo: GitHubRepo? = null,
+    val selectedBranch: String = "main",
+    val branches: List<String> = emptyList(),
+    val workflows: List<GitHubWorkflow> = emptyList(),
+    val runs: List<GitHubWorkflowRun> = emptyList(),
+    val expandedRunId: Long? = null,
+    val jobsByRunId: Map<Long, List<GitHubWorkflowJob>> = emptyMap(),
+    val artifactsByRunId: Map<Long, List<GitHubArtifact>> = emptyMap(),
+    val loadingRunDetailsId: Long? = null,
+    val downloadingArtifactId: Long? = null,
+    val lastDownloadedApk: SavedApkResult? = null,
+    val detectedProjectType: ApkProjectType = ApkProjectType.ANDROID_GRADLE,
+    val isLoading: Boolean = false,
+    val isTriggering: Boolean = false,
+    val error: String? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -121,6 +148,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _githubState = MutableStateFlow(GitHubUiState())
     val githubState: StateFlow<GitHubUiState> = _githubState.asStateFlow()
 
+    private val _actionsState = MutableStateFlow(ActionsUiState())
+    val actionsState: StateFlow<ActionsUiState> = _actionsState.asStateFlow()
+
     private val _isCloningOrCreating = MutableStateFlow(false)
     val isCloningOrCreating: StateFlow<Boolean> = _isCloningOrCreating.asStateFlow()
 
@@ -132,6 +162,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var aiStreamJob: Job? = null
     private var deviceFlowJob: Job? = null
+    private var actionsPollJob: Job? = null
+    private var activePendingDeviceFlow: PendingDeviceFlowRecord? = null
     private var pendingOAuthState: String? = null
 
     init {
@@ -139,7 +171,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.ensureDefaultsSeeded()
             val s = repository.settings.first()
             if (s.githubLogin.isNotBlank() && repository.hasGitHubSession()) {
+                repository.refreshGitHubUserScopes()
                 refreshGitHubRepos()
+            } else {
+                // Resume any unfinished device flow if Android killed the process while user was in Chrome
+                val pending = repository.pendingDeviceFlow.first()
+                if (pending != null) {
+                    resumeDeviceFlowPolling(pending, pollImmediately = true)
+                }
             }
         }
     }
@@ -214,56 +253,144 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         deviceFlowJob?.cancel()
-        deviceFlowJob = viewModelScope.launch {
-            _githubState.update { it.copy(isLoading = true, error = null) }
+        viewModelScope.launch {
+            _githubState.update {
+                it.copy(isLoading = true, error = null, deviceFlowStatusText = "Requesting device code...")
+            }
             repository.requestGitHubDeviceCode(clientId)
                 .onSuccess { code ->
-                    _githubState.update {
-                        it.copy(
-                            isLoading = false,
-                            activeDeviceCode = code,
-                            isPollingDeviceFlow = true,
-                        )
-                    }
-                    val intervalMs = (code.intervalSeconds.coerceAtLeast(5)) * 1000L
-                    val deadline = System.currentTimeMillis() + code.expiresInSeconds * 1000L
-                    while (System.currentTimeMillis() < deadline) {
-                        delay(intervalMs)
-                        val poll = repository.pollGitHubDeviceToken(clientId, code.deviceCode)
-                        val token = poll.getOrNull()
-                        if (!token.isNullOrBlank()) {
-                            _githubState.update {
-                                it.copy(activeDeviceCode = null, isPollingDeviceFlow = false)
-                            }
-                            signInWithGitHubToken(token)
-                            return@launch
-                        }
-                        if (poll.isFailure) {
-                            _githubState.update {
-                                it.copy(
-                                    activeDeviceCode = null,
-                                    isPollingDeviceFlow = false,
-                                    error = poll.exceptionOrNull()?.message,
-                                )
-                            }
-                            return@launch
-                        }
-                    }
-                    _githubState.update {
-                        it.copy(activeDeviceCode = null, isPollingDeviceFlow = false, error = "Device code expired")
-                    }
+                    val record = PendingDeviceFlowRecord(
+                        clientId = clientId.trim(),
+                        deviceCode = code.deviceCode,
+                        userCode = code.userCode,
+                        verificationUri = code.verificationUri,
+                        expiresAtMs = System.currentTimeMillis() + code.expiresInSeconds * 1000L,
+                        intervalSeconds = code.intervalSeconds.coerceAtLeast(5),
+                    )
+                    resumeDeviceFlowPolling(record, pollImmediately = false)
                 }
                 .onFailure { err ->
                     _githubState.update {
-                        it.copy(isLoading = false, error = err.message ?: "Device flow failed")
+                        it.copy(
+                            isLoading = false,
+                            deviceFlowStatusText = "",
+                            error = err.message ?: "Device flow failed",
+                        )
                     }
                 }
         }
     }
 
+    private fun resumeDeviceFlowPolling(record: PendingDeviceFlowRecord, pollImmediately: Boolean) {
+        activePendingDeviceFlow = record
+        deviceFlowJob?.cancel()
+        _githubState.update {
+            it.copy(
+                isLoading = false,
+                error = null,
+                activeDeviceCode = GitHubDeviceCode(
+                    deviceCode = record.deviceCode,
+                    userCode = record.userCode,
+                    verificationUri = record.verificationUri,
+                    expiresInSeconds = ((record.expiresAtMs - System.currentTimeMillis()) / 1000L)
+                        .toInt()
+                        .coerceAtLeast(10),
+                    intervalSeconds = record.intervalSeconds,
+                ),
+                isPollingDeviceFlow = true,
+                deviceFlowStatusText = "Waiting for GitHub authorization...",
+            )
+        }
+        deviceFlowJob = viewModelScope.launch {
+            var intervalMs = record.intervalSeconds.coerceAtLeast(5) * 1000L
+            var firstPass = pollImmediately
+            while (System.currentTimeMillis() < record.expiresAtMs) {
+                if (!firstPass) {
+                    delay(intervalMs)
+                }
+                firstPass = false
+                when (val result = repository.pollGitHubDeviceToken(record.clientId, record.deviceCode)) {
+                    is DevicePollResult.Authorized -> {
+                        activePendingDeviceFlow = null
+                        _githubState.update {
+                            it.copy(
+                                activeDeviceCode = null,
+                                isPollingDeviceFlow = false,
+                                deviceFlowStatusText = "Signing in...",
+                            )
+                        }
+                        signInWithGitHubToken(result.accessToken)
+                        return@launch
+                    }
+                    DevicePollResult.Pending -> {
+                        _githubState.update {
+                            it.copy(deviceFlowStatusText = "Waiting for GitHub authorization...")
+                        }
+                    }
+                    is DevicePollResult.SlowDown -> {
+                        intervalMs = result.intervalSeconds.coerceAtLeast(6) * 1000L
+                        _githubState.update {
+                            it.copy(deviceFlowStatusText = "Waiting for GitHub (checking every ${result.intervalSeconds}s)...")
+                        }
+                    }
+                    is DevicePollResult.TransientError -> {
+                        // Do NOT cancel when returning from Chrome Custom Tab!
+                        _githubState.update {
+                            it.copy(deviceFlowStatusText = "Reconnecting to check GitHub sign-in...")
+                        }
+                    }
+                    is DevicePollResult.FatalError -> {
+                        activePendingDeviceFlow = null
+                        repository.clearPendingDeviceFlow()
+                        _githubState.update {
+                            it.copy(
+                                activeDeviceCode = null,
+                                isPollingDeviceFlow = false,
+                                deviceFlowStatusText = "",
+                                error = result.message,
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            }
+            activePendingDeviceFlow = null
+            repository.clearPendingDeviceFlow()
+            _githubState.update {
+                it.copy(
+                    activeDeviceCode = null,
+                    isPollingDeviceFlow = false,
+                    deviceFlowStatusText = "",
+                    error = "Device code expired. Please try again.",
+                )
+            }
+        }
+    }
+
+    /** Called automatically from MainActivity.onResume() and the manual "Check now" button. */
+    fun pollDeviceFlowImmediately() {
+        val pending = activePendingDeviceFlow
+        if (pending != null && System.currentTimeMillis() < pending.expiresAtMs) {
+            resumeDeviceFlowPolling(pending, pollImmediately = true)
+            return
+        }
+        viewModelScope.launch {
+            if (settings.value.githubLogin.isBlank()) {
+                val saved = repository.pendingDeviceFlow.first()
+                if (saved != null) {
+                    resumeDeviceFlowPolling(saved, pollImmediately = true)
+                }
+            }
+        }
+    }
+
     fun cancelGitHubDeviceFlow() {
         deviceFlowJob?.cancel()
-        _githubState.update { it.copy(activeDeviceCode = null, isPollingDeviceFlow = false) }
+        activePendingDeviceFlow = null
+        viewModelScope.launch { repository.clearPendingDeviceFlow() }
+        _githubState.update {
+            it.copy(activeDeviceCode = null, isPollingDeviceFlow = false, deviceFlowStatusText = "")
+        }
     }
 
     fun saveGitHubOAuthConfig(clientId: String, clientSecret: String) {
@@ -283,9 +410,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun hasGitHubClientSecret(): Boolean = repository.hasGitHubOAuthClientSecret()
 
     fun signOutGitHub() {
+        actionsPollJob?.cancel()
+        activePendingDeviceFlow = null
+        deviceFlowJob?.cancel()
         viewModelScope.launch {
             repository.signOutGitHub()
             _githubState.value = GitHubUiState()
+            _actionsState.value = ActionsUiState()
             emitMessage("Signed out of GitHub")
         }
     }
@@ -293,15 +424,213 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshGitHubRepos() {
         viewModelScope.launch {
             _githubState.update { it.copy(isLoading = true, error = null) }
+            repository.refreshGitHubUserScopes()
             repository.fetchAllGitHubRepos()
                 .onSuccess { list ->
                     _githubState.update { it.copy(isLoading = false, repos = list, error = null) }
+                    val currentSelected = _actionsState.value.selectedRepo
+                    if (currentSelected == null && list.isNotEmpty()) {
+                        selectActionsRepo(list.first())
+                    }
                 }
                 .onFailure { err ->
                     _githubState.update {
                         it.copy(isLoading = false, error = err.message ?: "Failed to load GitHub repositories")
                     }
                 }
+        }
+    }
+
+    // --- GitHub Actions (APK Builds) ---
+
+    fun selectActionsRepo(repo: GitHubRepo) {
+        _actionsState.update {
+            ActionsUiState(
+                selectedRepo = repo,
+                selectedBranch = repo.defaultBranch.ifBlank { "main" },
+                isLoading = true,
+            )
+        }
+        refreshActionsData(repo)
+    }
+
+    fun selectActionsBranch(branch: String) {
+        _actionsState.update { it.copy(selectedBranch = branch) }
+    }
+
+    fun refreshActionsData(targetRepo: GitHubRepo? = _actionsState.value.selectedRepo) {
+        val repo = targetRepo ?: return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        val repoName = repo.name
+        if (owner.isBlank() || repoName.isBlank()) return
+
+        viewModelScope.launch {
+            _actionsState.update { it.copy(isLoading = true, error = null) }
+            val branchesRes = repository.listRepoBranches(owner, repoName)
+            val workflowsRes = repository.listRepoWorkflows(owner, repoName)
+            val runsRes = repository.listRepoWorkflowRuns(owner, repoName)
+            val branchList = branchesRes.getOrDefault(listOf(repo.defaultBranch.ifBlank { "main" }))
+            val activeBranch = _actionsState.value.selectedBranch.takeIf { it in branchList }
+                ?: repo.defaultBranch.takeIf { it in branchList }
+                ?: branchList.firstOrNull().orEmpty().ifBlank { "main" }
+            val projectType = runCatching {
+                repository.detectRepoProjectType(owner, repoName, activeBranch)
+            }.getOrDefault(ApkProjectType.ANDROID_GRADLE)
+
+            val firstErr = workflowsRes.exceptionOrNull()?.message ?: runsRes.exceptionOrNull()?.message
+            val runs = runsRes.getOrDefault(emptyList())
+
+            _actionsState.update {
+                it.copy(
+                    branches = branchList,
+                    selectedBranch = activeBranch,
+                    workflows = workflowsRes.getOrDefault(emptyList()),
+                    runs = runs,
+                    detectedProjectType = projectType,
+                    isLoading = false,
+                    error = firstErr,
+                )
+            }
+            scheduleActionsPollingIfNeeded(repo, runs)
+        }
+    }
+
+    private fun scheduleActionsPollingIfNeeded(repo: GitHubRepo, runs: List<GitHubWorkflowRun>) {
+        actionsPollJob?.cancel()
+        if (runs.none { it.isActive }) return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        actionsPollJob = viewModelScope.launch {
+            var attempts = 0
+            while (attempts < 45) {
+                delay(8000L)
+                attempts++
+                if (_actionsState.value.selectedRepo?.id != repo.id) return@launch
+                val freshRuns = repository.listRepoWorkflowRuns(owner, repo.name).getOrNull() ?: continue
+                _actionsState.update { it.copy(runs = freshRuns) }
+                val expandedId = _actionsState.value.expandedRunId
+                if (expandedId != null && freshRuns.any { it.id == expandedId }) {
+                    val jobs = repository.listRunJobs(owner, repo.name, expandedId).getOrNull()
+                    val artifacts = repository.listRunArtifacts(owner, repo.name, expandedId).getOrNull()
+                    _actionsState.update { state ->
+                        state.copy(
+                            jobsByRunId = if (jobs != null) state.jobsByRunId + (expandedId to jobs) else state.jobsByRunId,
+                            artifactsByRunId = if (artifacts != null) state.artifactsByRunId + (expandedId to artifacts) else state.artifactsByRunId,
+                        )
+                    }
+                }
+                if (freshRuns.none { it.isActive }) return@launch
+            }
+        }
+    }
+
+    fun triggerApkBuild(workflowId: Long) {
+        val repo = _actionsState.value.selectedRepo ?: return
+        val branch = _actionsState.value.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            _actionsState.update { it.copy(isTriggering = true, error = null) }
+            repository.dispatchRepoWorkflow(owner, repo.name, workflowId, branch)
+                .onSuccess {
+                    emitMessage("APK build started on branch '$branch'")
+                    delay(1800L)
+                    refreshActionsData(repo)
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to start APK build"
+                    _actionsState.update { it.copy(error = msg) }
+                    emitMessage(msg)
+                }
+            _actionsState.update { it.copy(isTriggering = false) }
+        }
+    }
+
+    fun addApkWorkflowToRepo(projectType: ApkProjectType) {
+        val repo = _actionsState.value.selectedRepo ?: return
+        val branch = _actionsState.value.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            _actionsState.update { it.copy(isTriggering = true, error = null) }
+            repository.installApkBuildWorkflow(owner, repo.name, branch, projectType)
+                .onSuccess { path ->
+                    emitMessage("Added $path to ${repo.name} ($branch)")
+                    delay(1500L)
+                    refreshActionsData(repo)
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to add build workflow"
+                    _actionsState.update { it.copy(error = msg) }
+                    emitMessage(msg)
+                }
+            _actionsState.update { it.copy(isTriggering = false) }
+        }
+    }
+
+    fun toggleRunDetails(runId: Long) {
+        val state = _actionsState.value
+        if (state.expandedRunId == runId) {
+            _actionsState.update { it.copy(expandedRunId = null) }
+            return
+        }
+        val repo = state.selectedRepo ?: return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        _actionsState.update { it.copy(expandedRunId = runId, loadingRunDetailsId = runId) }
+        viewModelScope.launch {
+            val jobs = repository.listRunJobs(owner, repo.name, runId).getOrDefault(emptyList())
+            val artifacts = repository.listRunArtifacts(owner, repo.name, runId).getOrDefault(emptyList())
+            _actionsState.update { current ->
+                current.copy(
+                    jobsByRunId = current.jobsByRunId + (runId to jobs),
+                    artifactsByRunId = current.artifactsByRunId + (runId to artifacts),
+                    loadingRunDetailsId = if (current.loadingRunDetailsId == runId) null else current.loadingRunDetailsId,
+                )
+            }
+        }
+    }
+
+    fun rerunActionsWorkflow(runId: Long) {
+        val repo = _actionsState.value.selectedRepo ?: return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            repository.rerunRepoWorkflow(owner, repo.name, runId)
+                .onSuccess {
+                    emitMessage("Re-running workflow...")
+                    delay(1500L)
+                    refreshActionsData(repo)
+                }
+                .onFailure { emitMessage(it.message ?: "Re-run failed") }
+        }
+    }
+
+    fun cancelActionsWorkflow(runId: Long) {
+        val repo = _actionsState.value.selectedRepo ?: return
+        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
+        viewModelScope.launch {
+            repository.cancelRepoWorkflow(owner, repo.name, runId)
+                .onSuccess {
+                    emitMessage("Cancelling workflow run...")
+                    delay(1500L)
+                    refreshActionsData(repo)
+                }
+                .onFailure { emitMessage(it.message ?: "Cancel failed") }
+        }
+    }
+
+    fun downloadArtifactApk(artifact: GitHubArtifact) {
+        viewModelScope.launch {
+            _actionsState.update { it.copy(downloadingArtifactId = artifact.id, error = null) }
+            repository.downloadAndSaveArtifact(artifact)
+                .onSuccess { savedList ->
+                    val first = savedList.firstOrNull()
+                    _actionsState.update { it.copy(lastDownloadedApk = first) }
+                    val label = first?.savedLocationLabel ?: artifact.name
+                    emitMessage("Saved to $label")
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to download APK"
+                    _actionsState.update { it.copy(error = msg) }
+                    emitMessage(msg)
+                }
+            _actionsState.update { it.copy(downloadingArtifactId = null) }
         }
     }
 

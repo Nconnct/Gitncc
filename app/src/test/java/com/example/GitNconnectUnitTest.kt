@@ -199,13 +199,30 @@ class GitNconnectUnitTest {
         assertEquals("text/plain", LocalFolderBridge.guessMimeType("notes.txt"))
         assertEquals("Ov23li8xnwUGGsyZKu4L", com.example.data.local.AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID)
 
-        val ghAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Ov23li8xnwUGGsyZKu4L", "nonce123")
-        assertTrue(ghAppUrl.contains("client_id=Ov23li8xnwUGGsyZKu4L"))
-        assertTrue(ghAppUrl.contains("redirect_uri=gitnconnect%3A%2F%2Fauth"))
+        // Newer GitHub OAuth Apps start with Ov23li and MUST request repo & workflow scopes.
+        val oauthAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Ov23li8xnwUGGsyZKu4L", "nonce123")
+        assertTrue(oauthAppUrl.contains("client_id=Ov23li8xnwUGGsyZKu4L"))
+        assertTrue(oauthAppUrl.contains("redirect_uri=gitnconnect%3A%2F%2Fauth"))
+        assertTrue(oauthAppUrl.contains("scope="))
+        assertTrue(oauthAppUrl.contains("repo"))
+        assertTrue(oauthAppUrl.contains("workflow"))
+
+        // GitHub Apps start with Iv1. / Iv23 and omit scope=.
+        val ghAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Iv1.abc123", "nonce123")
         assertFalse(ghAppUrl.contains("scope="))
 
-        val oauthAppUrl = com.example.github.GitHubApiClient.buildAuthorizeUrl("Iv1_legacy_id", "nonce123")
-        assertTrue(oauthAppUrl.contains("scope="))
+        assertTrue(com.example.github.GitHubApiClient.hasRequiredRepoScope("repo, workflow, read:user"))
+        assertFalse(com.example.github.GitHubApiClient.hasRequiredRepoScope(""))
+        assertFalse(com.example.github.GitHubApiClient.hasRequiredRepoScope("read:user, user:email"))
+
+        val androidYaml = com.example.github.ApkWorkflowTemplates.androidGradleWorkflow("main")
+        assertTrue(androidYaml.contains("workflow_dispatch:"))
+        assertTrue(androidYaml.contains("assembleDebug"))
+        assertTrue(androidYaml.contains("upload-artifact@v4"))
+
+        val flutterYaml = com.example.github.ApkWorkflowTemplates.flutterWorkflow("main")
+        assertTrue(flutterYaml.contains("workflow_dispatch:"))
+        assertTrue(flutterYaml.contains("flutter build apk"))
     }
 
     private fun buildTestGgufHeader(

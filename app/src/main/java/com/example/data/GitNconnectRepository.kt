@@ -32,10 +32,20 @@ import com.example.git.GitStatusSummary
 import com.example.git.GitSyncResult
 import com.example.git.RepoFileEntry
 import com.example.git.SshKeyGenerator
+import com.example.data.local.PendingDeviceFlowRecord
+import com.example.github.ApkDownloadHelper
+import com.example.github.ApkProjectType
+import com.example.github.DevicePollResult
+import com.example.github.GitHubActionsClient
 import com.example.github.GitHubApiClient
+import com.example.github.GitHubArtifact
 import com.example.github.GitHubDeviceCode
 import com.example.github.GitHubRepo
 import com.example.github.GitHubUser
+import com.example.github.GitHubWorkflow
+import com.example.github.GitHubWorkflowJob
+import com.example.github.GitHubWorkflowRun
+import com.example.github.SavedApkResult
 import com.example.sync.LocalFolderBridge
 import com.example.sync.SyncScheduler
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +68,7 @@ class GitNconnectRepository(private val context: Context) {
     val gitEngine = GitEngine()
     val aiClient = AiStreamClient()
     val githubApi = GitHubApiClient()
+    val githubActions = GitHubActionsClient()
     val folderBridge = LocalFolderBridge(context)
 
     private val reposRootDir: File
@@ -144,22 +155,38 @@ class GitNconnectRepository(private val context: Context) {
         val res = githubApi.fetchAuthenticatedUser(token)
         res.onSuccess { user ->
             vault.putSecret(KEY_GITHUB_TOKEN, token.trim())
+            prefs.clearPendingDeviceFlow()
             prefs.saveGitHubProfile(
                 login = user.login,
                 displayName = user.name,
                 email = user.email,
                 avatarUrl = user.avatarUrl,
+                scopes = user.grantedScopes,
             )
         }
         return res
     }
 
+    suspend fun refreshGitHubUserScopes() {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return
+        githubApi.fetchAuthenticatedUser(token).onSuccess { user ->
+            prefs.saveGitHubScopes(user.grantedScopes)
+        }
+    }
+
     suspend fun signOutGitHub() {
         vault.removeSecret(KEY_GITHUB_TOKEN)
+        prefs.clearPendingDeviceFlow()
         prefs.clearGitHubProfile()
     }
 
     fun hasGitHubSession(): Boolean = vault.hasSecret(KEY_GITHUB_TOKEN)
+
+    val pendingDeviceFlow: Flow<PendingDeviceFlowRecord?> = prefs.pendingDeviceFlow
+
+    suspend fun savePendingDeviceFlow(record: PendingDeviceFlowRecord) = prefs.savePendingDeviceFlow(record)
+    suspend fun clearPendingDeviceFlow() = prefs.clearPendingDeviceFlow()
 
     suspend fun fetchAllGitHubRepos(): Result<List<GitHubRepo>> {
         val token = vault.getSecret(KEY_GITHUB_TOKEN)
@@ -180,12 +207,113 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> {
         val cleanId = clientId.trim()
         val res = githubApi.requestDeviceCode(cleanId)
-        res.onSuccess { prefs.saveGitHubOAuthClientId(cleanId) }
+        res.onSuccess { code ->
+            prefs.saveGitHubOAuthClientId(cleanId)
+            prefs.savePendingDeviceFlow(
+                PendingDeviceFlowRecord(
+                    clientId = cleanId,
+                    deviceCode = code.deviceCode,
+                    userCode = code.userCode,
+                    verificationUri = code.verificationUri,
+                    expiresAtMs = System.currentTimeMillis() + code.expiresInSeconds * 1000L,
+                    intervalSeconds = code.intervalSeconds.coerceAtLeast(5),
+                ),
+            )
+        }
         return res
     }
 
-    suspend fun pollGitHubDeviceToken(clientId: String, deviceCode: String): Result<String?> =
+    suspend fun pollGitHubDeviceToken(clientId: String, deviceCode: String): DevicePollResult =
         githubApi.pollDeviceAccessToken(clientId, deviceCode)
+
+    // --- GitHub Actions (APK Builds) ---
+
+    suspend fun listRepoBranches(owner: String, repo: String): Result<List<String>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.listBranches(token, owner, repo)
+    }
+
+    suspend fun listRepoWorkflows(owner: String, repo: String): Result<List<GitHubWorkflow>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.listWorkflows(token, owner, repo)
+    }
+
+    suspend fun listRepoWorkflowRuns(owner: String, repo: String): Result<List<GitHubWorkflowRun>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.listWorkflowRuns(token, owner, repo)
+    }
+
+    suspend fun listRunJobs(owner: String, repo: String, runId: Long): Result<List<GitHubWorkflowJob>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.listRunJobs(token, owner, repo, runId)
+    }
+
+    suspend fun listRunArtifacts(owner: String, repo: String, runId: Long): Result<List<GitHubArtifact>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.listRunArtifacts(token, owner, repo, runId)
+    }
+
+    suspend fun dispatchRepoWorkflow(
+        owner: String,
+        repo: String,
+        workflowId: Long,
+        ref: String,
+    ): Result<Unit> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.dispatchWorkflow(token, owner, repo, workflowId, ref)
+    }
+
+    suspend fun rerunRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.rerunWorkflow(token, owner, repo, runId)
+    }
+
+    suspend fun cancelRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.cancelWorkflowRun(token, owner, repo, runId)
+    }
+
+    suspend fun detectRepoProjectType(owner: String, repo: String, branch: String): ApkProjectType {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return ApkProjectType.ANDROID_GRADLE
+        return githubActions.detectProjectType(token, owner, repo, branch)
+    }
+
+    suspend fun installApkBuildWorkflow(
+        owner: String,
+        repo: String,
+        branch: String,
+        projectType: ApkProjectType,
+    ): Result<String> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        return githubActions.commitApkBuildWorkflow(token, owner, repo, branch, projectType)
+    }
+
+    suspend fun downloadAndSaveArtifact(artifact: GitHubArtifact): Result<List<SavedApkResult>> {
+        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+        val tempZip = File(context.cacheDir, "gh_artifact_${artifact.id}.zip")
+        return githubActions.downloadArtifactZip(token, artifact.archiveDownloadUrl, tempZip).fold(
+            onSuccess = { zip ->
+                val extracted = ApkDownloadHelper.extractAndSaveToDownloads(context, zip, artifact.name)
+                zip.delete()
+                extracted
+            },
+            onFailure = { err ->
+                tempZip.delete()
+                Result.failure(err)
+            },
+        )
+    }
 
     fun saveGitHubOAuthClientSecret(secret: String) {
         if (secret.isBlank()) vault.removeSecret(KEY_GITHUB_CLIENT_SECRET)
