@@ -198,7 +198,16 @@ class GitEngine {
 
         val statusAfterPull = getStatusInternal(repoDir)
         if (statusAfterPull.aheadCount > 0) {
-            return@withContext push(repoDir, username, token)
+            val firstPush = push(repoDir, username, token)
+            if (firstPush.success) return@withContext firstPush
+            // Auto-recover once when the remote branch moved during push (e.g. concurrent commit / stale ref).
+            val msg = firstPush.message.lowercase()
+            if (msg.contains("cannot lock ref") || msg.contains("nonfastforward") || msg.contains("rejected_nonfastforward")) {
+                val retryPull = pull(repoDir, username, token)
+                if (!retryPull.success) return@withContext retryPull
+                return@withContext push(repoDir, username, token)
+            }
+            return@withContext firstPush
         }
         GitSyncResult(
             success = true,
@@ -265,19 +274,89 @@ class GitEngine {
 
     suspend fun stageFile(repoDir: File, relativePath: String) = withContext(Dispatchers.IO) {
         openGit(repoDir).use { git ->
-            val target = File(repoDir, relativePath)
-            if (target.exists()) {
-                git.add().addFilepattern(relativePath).call()
-            } else {
-                git.rm().addFilepattern(relativePath).call()
+            try {
+                val target = File(repoDir, relativePath)
+                if (target.exists()) {
+                    git.add().addFilepattern(relativePath).call()
+                } else {
+                    git.rm().addFilepattern(relativePath).call()
+                }
+            } catch (e: Exception) {
+                val rootCause = generateSequence<Throwable>(e) { it.cause }.lastOrNull()?.message
+                throw IllegalStateException(rootCause?.takeIf { it.isNotBlank() } ?: e.message ?: "Failed to stage $relativePath", e)
             }
         }
     }
 
     suspend fun stageAll(repoDir: File) = withContext(Dispatchers.IO) {
         openGit(repoDir).use { git ->
-            git.add().addFilepattern(".").call()
-            git.add().setUpdate(true).addFilepattern(".").call()
+            val primaryError = runCatching {
+                git.add().addFilepattern(".").call()
+                git.add().setUpdate(true).addFilepattern(".").call()
+            }.exceptionOrNull() ?: return@use
+
+            // Fallback for large working trees where JGit's wildcard add throws on a single bad/locked/missing entry.
+            val status = git.status().call()
+            val toAdd = (status.modified + status.untracked).sorted()
+            val toRemove = status.missing.sorted()
+            var stagedCount = 0
+            var firstFailure: String? = null
+
+            for (chunk in toAdd.chunked(100)) {
+                val ok = runCatching {
+                    val cmd = git.add()
+                    chunk.forEach { cmd.addFilepattern(it) }
+                    cmd.call()
+                }.isSuccess
+                if (ok) {
+                    stagedCount += chunk.size
+                } else {
+                    for (path in chunk) {
+                        val file = File(repoDir, path)
+                        if (!file.exists()) continue
+                        runCatching {
+                            git.add().addFilepattern(path).call()
+                            stagedCount++
+                        }.onFailure { err ->
+                            if (firstFailure == null) {
+                                firstFailure = generateSequence<Throwable>(err) { it.cause }.lastOrNull()?.message
+                                    ?: "$path: ${err.message}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (chunk in toRemove.chunked(100)) {
+                val ok = runCatching {
+                    val cmd = git.rm()
+                    chunk.forEach { cmd.addFilepattern(it) }
+                    cmd.call()
+                }.isSuccess
+                if (ok) {
+                    stagedCount += chunk.size
+                } else {
+                    for (path in chunk) {
+                        runCatching {
+                            git.rm().addFilepattern(path).call()
+                            stagedCount++
+                        }.onFailure { err ->
+                            if (firstFailure == null) {
+                                firstFailure = generateSequence<Throwable>(err) { it.cause }.lastOrNull()?.message
+                                    ?: "$path: ${err.message}"
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (stagedCount == 0 && (toAdd.isNotEmpty() || toRemove.isNotEmpty())) {
+                val rootCause = firstFailure
+                    ?: generateSequence<Throwable>(primaryError) { it.cause }.lastOrNull()?.message
+                    ?: primaryError.message
+                    ?: "Failed to stage files"
+                throw IllegalStateException(rootCause, primaryError)
+            }
         }
     }
 

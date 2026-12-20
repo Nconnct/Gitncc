@@ -74,6 +74,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -136,7 +137,7 @@ fun RepositoriesScreen(
     var showAddSheet by remember { mutableStateOf(false) }
     var showLogsSheet by remember { mutableStateOf(false) }
     var repoToDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
-    var folderTargetRepoId by remember { mutableStateOf<String?>(null) }
+    var folderTargetRepoId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val cardFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -530,7 +531,7 @@ private fun RepositoryCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 BranchPill(branchName = repo.currentBranch)
-                if (repo.linkedFolderName.isNotBlank()) {
+                if (repo.linkedFolderUri.isNotBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                         shape = RoundedCornerShape(8.dp),
@@ -547,7 +548,7 @@ private fun RepositoryCard(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = repo.linkedFolderName,
+                                text = repo.linkedFolderName.ifBlank { "Linked Folder" },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 maxLines = 1,
@@ -622,7 +623,7 @@ private fun RepositoryCard(
                 ) {
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (repo.linkedFolderName.isNotBlank()) "Folder" else "Link Folder")
+                    Text(if (repo.linkedFolderUri.isNotBlank()) "Folder" else "Link Folder")
                 }
                 FilledTonalButton(
                     onClick = onSync,

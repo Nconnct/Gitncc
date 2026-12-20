@@ -1030,13 +1030,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _workspace.update { it.copy(isBusy = true, busyMessage = "Linking local folder...") }
             runCatching { repository.linkLocalFolder(repoId, treeUri) }
                 .onSuccess { updated ->
-                    emitMessage("Linked folder '${updated.linkedFolderName}'")
                     if (_workspace.value.repo?.id == repoId) {
+                        _workspace.update { it.copy(repo = updated) }
                         loadWorkspace(repoId)
                     }
+                    emitMessage(updated.lastSyncMessage.ifBlank { "Linked folder '${updated.linkedFolderName}'" })
                 }
                 .onFailure { err ->
-                    _workspace.update { it.copy(isBusy = false, busyMessage = "") }
+                    if (_workspace.value.repo?.id == repoId) {
+                        loadWorkspace(repoId)
+                    } else {
+                        _workspace.update { it.copy(isBusy = false, busyMessage = "") }
+                    }
                     emitMessage("Failed to link folder: ${err.message}")
                 }
         }

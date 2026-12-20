@@ -487,19 +487,44 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun linkLocalFolder(repoId: String, treeUri: Uri): RepositoryEntity {
         takeFolderPermission(treeUri)
         val repo = repoDao.getById(repoId) ?: error("Repository not found")
-        val folderName = folderBridge.resolveFolderDisplayName(treeUri)
+        val folderName = runCatching { folderBridge.resolveFolderDisplayName(treeUri) }
+            .getOrDefault("")
+            .ifBlank { "Linked Folder" }
         val dir = File(repo.localPath)
+        val now = System.currentTimeMillis()
 
-        // First pull any files already in the phone folder into the repo, then mirror repo -> folder
-        val toRepo = folderBridge.syncFolderToRepo(treeUri, dir)
-        val toFolder = folderBridge.syncRepoToFolder(treeUri, dir)
+        // Persist the linked folder FIRST so large mirror operations or single-file SAF errors
+        // can never leave the repository stuck showing "No phone folder linked".
+        repoDao.updateLinkedFolder(
+            id = repoId,
+            uri = treeUri.toString(),
+            name = folderName,
+            autoCommit = true,
+            lastFolderSyncAt = now,
+        )
 
-        val updated = repo.copy(
+        var mirrorWarning: String? = null
+        val toRepo = runCatching { folderBridge.syncFolderToRepo(treeUri, dir) }
+            .onFailure { mirrorWarning = it.message ?: "Partial folder import error" }
+            .getOrDefault(com.example.sync.FolderSyncSummary())
+        val toFolder = runCatching { folderBridge.syncRepoToFolder(treeUri, dir) }
+            .onFailure { err ->
+                if (mirrorWarning == null) mirrorWarning = err.message ?: "Partial folder export error"
+            }
+            .getOrDefault(com.example.sync.FolderSyncSummary())
+
+        val latest = repoDao.getById(repoId) ?: repo
+        val linkMessage = if (mirrorWarning == null) {
+            "Linked folder '$folderName' (${toRepo.copiedToRepo} from folder, ${toFolder.copiedToFolder} to folder)"
+        } else {
+            "Linked folder '$folderName' (initial sync warning: $mirrorWarning)"
+        }
+        val updated = latest.copy(
             linkedFolderUri = treeUri.toString(),
             linkedFolderName = folderName,
             autoCommitOnSync = true,
             lastFolderSyncAt = System.currentTimeMillis(),
-            lastSyncMessage = "Linked folder '$folderName' (${toRepo.copiedToRepo} from folder, ${toFolder.copiedToFolder} to folder)",
+            lastSyncMessage = linkMessage,
         )
         repoDao.update(updated)
         syncLogDao.insert(
@@ -507,8 +532,8 @@ class GitNconnectRepository(private val context: Context) {
                 repoId = repo.id,
                 repoName = repo.name,
                 operation = "LINK_FOLDER",
-                status = SyncStatus.SUCCESS.name,
-                message = "Linked phone folder '$folderName'",
+                status = if (mirrorWarning == null) SyncStatus.SUCCESS.name else SyncStatus.ERROR.name,
+                message = linkMessage,
                 filesChanged = toRepo.totalChanges + toFolder.totalChanges,
             ),
         )
@@ -516,12 +541,12 @@ class GitNconnectRepository(private val context: Context) {
     }
 
     suspend fun unlinkLocalFolder(repoId: String) {
-        val repo = repoDao.getById(repoId) ?: return
-        repoDao.update(
-            repo.copy(
-                linkedFolderUri = "",
-                linkedFolderName = "",
-            ),
+        repoDao.updateLinkedFolder(
+            id = repoId,
+            uri = "",
+            name = "",
+            autoCommit = true,
+            lastFolderSyncAt = 0L,
         )
     }
 
@@ -715,7 +740,7 @@ class GitNconnectRepository(private val context: Context) {
 
     suspend fun syncRepository(repoId: String): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
-        repoDao.update(repo.copy(lastSyncStatus = SyncStatus.SYNCING.name))
+        repoDao.updateSyncStatus(repoId, SyncStatus.SYNCING.name)
         val dir = File(repo.localPath)
         val userSettings = prefs.settings.first()
         val (effectiveUser, effectiveToken) = resolveCredentials(repo, userSettings)
@@ -775,15 +800,16 @@ class GitNconnectRepository(private val context: Context) {
             if (autoCommitted) append(" • Auto-committed")
         }
 
+        val latestRepo = repoDao.getById(repo.id) ?: repo
         repoDao.update(
-            repo.copy(
+            latestRepo.copy(
                 currentBranch = result.currentBranch,
                 lastSyncStatus = statusEnum.name,
                 lastSyncMessage = combinedMsg,
                 lastSyncedAt = System.currentTimeMillis(),
-                lastFolderSyncAt = if (repo.linkedFolderUri.isNotBlank()) System.currentTimeMillis() else repo.lastFolderSyncAt,
-                hasLfsFilter = freshStatus?.hasLfsFilter ?: repo.hasLfsFilter,
-                hasCryptFilter = freshStatus?.hasCryptFilter ?: repo.hasCryptFilter,
+                lastFolderSyncAt = if (latestRepo.linkedFolderUri.isNotBlank()) System.currentTimeMillis() else latestRepo.lastFolderSyncAt,
+                hasLfsFilter = freshStatus?.hasLfsFilter ?: latestRepo.hasLfsFilter,
+                hasCryptFilter = freshStatus?.hasCryptFilter ?: latestRepo.hasCryptFilter,
             ),
         )
         syncLogDao.insert(
@@ -817,8 +843,9 @@ class GitNconnectRepository(private val context: Context) {
             result.success -> SyncStatus.SUCCESS
             else -> SyncStatus.ERROR
         }
+        val latestRepo = repoDao.getById(repo.id) ?: repo
         repoDao.update(
-            repo.copy(
+            latestRepo.copy(
                 currentBranch = result.currentBranch,
                 lastSyncStatus = statusEnum.name,
                 lastSyncMessage = result.message,
@@ -847,8 +874,9 @@ class GitNconnectRepository(private val context: Context) {
             GitSyncResult(false, message = err.message ?: "Push failed", currentBranch = repo.currentBranch)
         }
         val statusEnum = if (result.success) SyncStatus.SUCCESS else SyncStatus.ERROR
+        val latestRepo = repoDao.getById(repo.id) ?: repo
         repoDao.update(
-            repo.copy(
+            latestRepo.copy(
                 currentBranch = result.currentBranch,
                 lastSyncStatus = statusEnum.name,
                 lastSyncMessage = result.message,
@@ -944,12 +972,11 @@ class GitNconnectRepository(private val context: Context) {
             status.hasLfsFilter != repo.hasLfsFilter ||
             status.hasCryptFilter != repo.hasCryptFilter
         ) {
-            repoDao.update(
-                repo.copy(
-                    currentBranch = status.currentBranch,
-                    hasLfsFilter = status.hasLfsFilter,
-                    hasCryptFilter = status.hasCryptFilter,
-                ),
+            repoDao.updateRepoMetadata(
+                id = repo.id,
+                branch = status.currentBranch,
+                hasLfs = status.hasLfsFilter,
+                hasCrypt = status.hasCryptFilter,
             )
         }
         return status
@@ -998,17 +1025,18 @@ class GitNconnectRepository(private val context: Context) {
 
     suspend fun createBranch(repo: RepositoryEntity, name: String) {
         gitEngine.createBranch(File(repo.localPath), name, checkout = true)
-        repoDao.update(repo.copy(currentBranch = name.trim()))
+        repoDao.updateBranch(repo.id, name.trim())
     }
 
     suspend fun checkoutBranch(repo: RepositoryEntity, shortName: String) {
         val dir = File(repo.localPath)
         gitEngine.checkoutBranch(dir, shortName)
-        if (repo.linkedFolderUri.isNotBlank()) {
-            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
+        val latest = repoDao.getById(repo.id) ?: repo
+        if (latest.linkedFolderUri.isNotBlank()) {
+            runCatching { folderBridge.syncRepoToFolder(Uri.parse(latest.linkedFolderUri), dir) }
         }
         val newBranch = shortName.removePrefix("origin/")
-        repoDao.update(repo.copy(currentBranch = newBranch))
+        repoDao.updateBranch(repo.id, newBranch)
     }
 
     suspend fun listFiles(repo: RepositoryEntity, subPath: String): List<RepoFileEntry> =

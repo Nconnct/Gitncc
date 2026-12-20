@@ -112,8 +112,10 @@ fun WorkspaceChangesTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            val hasLinkedFolder = repo.linkedFolderUri.isNotBlank()
+            val folderLabel = repo.linkedFolderName.ifBlank { "Linked Folder" }
             Surface(
-                color = if (repo.linkedFolderUri.isNotBlank()) {
+                color = if (hasLinkedFolder) {
                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                 } else {
                     MaterialTheme.colorScheme.surfaceContainer
@@ -138,15 +140,15 @@ fun WorkspaceChangesTab(
                         )
                         Column {
                             Text(
-                                text = if (repo.linkedFolderName.isNotBlank()) {
-                                    "Linked Folder: ${repo.linkedFolderName}"
+                                text = if (hasLinkedFolder) {
+                                    "Linked Folder: $folderLabel"
                                 } else {
                                     "No phone folder linked"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                text = if (repo.linkedFolderName.isNotBlank()) {
+                                text = if (hasLinkedFolder) {
                                     "Edits in this phone folder mirror into the repo on sync."
                                 } else {
                                     "Connect a local storage folder to sync edits automatically."
@@ -156,7 +158,7 @@ fun WorkspaceChangesTab(
                             )
                         }
                     }
-                    if (repo.linkedFolderName.isNotBlank()) {
+                    if (hasLinkedFolder) {
                         FilledTonalButton(onClick = onSyncNow) {
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
@@ -720,10 +722,12 @@ fun WorkspaceHistoryAndConfigTab(
             shape = RoundedCornerShape(18.dp),
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val hasLinkedFolder = repo.linkedFolderUri.isNotBlank()
+                val folderLabel = repo.linkedFolderName.ifBlank { "Linked Folder" }
                 Text("Local Storage Folder Sync", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    text = if (repo.linkedFolderName.isNotBlank()) {
-                        "Connected to phone folder '${repo.linkedFolderName}'. Any edits in that folder are mirrored, auto-committed, and pushed on sync."
+                    text = if (hasLinkedFolder) {
+                        "Connected to phone folder '$folderLabel'. Any edits in that folder are mirrored, auto-committed, and pushed on sync."
                     } else {
                         "No external phone folder linked yet."
                     },
@@ -737,9 +741,9 @@ fun WorkspaceHistoryAndConfigTab(
                     ) {
                         Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (repo.linkedFolderName.isNotBlank()) "Change Folder" else "Select Folder")
+                        Text(if (hasLinkedFolder) "Change Folder" else "Select Folder")
                     }
-                    if (repo.linkedFolderName.isNotBlank()) {
+                    if (hasLinkedFolder) {
                         OutlinedButton(onClick = onUnlinkFolder) {
                             Text("Unlink")
                         }

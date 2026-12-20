@@ -27,6 +27,30 @@ interface RepositoryDao {
     @Update
     suspend fun update(repo: RepositoryEntity)
 
+    @Query(
+        "UPDATE repositories SET linkedFolderUri = :uri, linkedFolderName = :name, autoCommitOnSync = :autoCommit, lastFolderSyncAt = :lastFolderSyncAt WHERE id = :id",
+    )
+    suspend fun updateLinkedFolder(
+        id: String,
+        uri: String,
+        name: String,
+        autoCommit: Boolean,
+        lastFolderSyncAt: Long,
+    )
+
+    @Query(
+        "UPDATE repositories SET lastSyncStatus = :status WHERE id = :id",
+    )
+    suspend fun updateSyncStatus(id: String, status: String)
+
+    @Query(
+        "UPDATE repositories SET currentBranch = :branch, hasLfsFilter = :hasLfs, hasCryptFilter = :hasCrypt WHERE id = :id",
+    )
+    suspend fun updateRepoMetadata(id: String, branch: String, hasLfs: Boolean, hasCrypt: Boolean)
+
+    @Query("UPDATE repositories SET currentBranch = :branch WHERE id = :id")
+    suspend fun updateBranch(id: String, branch: String)
+
     @Query("DELETE FROM repositories WHERE id = :id")
     suspend fun deleteById(id: String)
 }

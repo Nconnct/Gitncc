@@ -54,18 +54,22 @@ class LocalFolderBridge(private val context: Context) {
 
     fun resolveFolderDisplayName(treeUri: Uri): String {
         val resolver = context.contentResolver
-        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-        resolver.query(
-            docUri,
-            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val name = cursor.getString(0)
-                if (!name.isNullOrBlank()) return name
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
+        if (rootDocId.isNotBlank()) {
+            runCatching {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                resolver.query(
+                    docUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
             }
         }
         return rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Linked Folder" }
@@ -87,34 +91,36 @@ class LocalFolderBridge(private val context: Context) {
 
             // 1. Copy new or changed files from SAF folder -> Git working tree
             for ((relPath, safEntry) in safFiles) {
-                // Skip stray '<name>.<ext>.txt' SAF artifacts when '<name>.<ext>' is already tracked in repo
-                if (relPath.endsWith(".txt", ignoreCase = true) && !repoFiles.containsKey(relPath)) {
-                    val baseWithoutTxt = relPath.removeSuffix(".txt")
-                    if (baseWithoutTxt.contains('.') && repoFiles.containsKey(baseWithoutTxt)) {
-                        continue
+                runCatching {
+                    // Skip stray '<name>.<ext>.txt' SAF artifacts when '<name>.<ext>' is already tracked in repo
+                    if (relPath.endsWith(".txt", ignoreCase = true) && !repoFiles.containsKey(relPath)) {
+                        val baseWithoutTxt = relPath.removeSuffix(".txt")
+                        if (baseWithoutTxt.contains('.') && repoFiles.containsKey(baseWithoutTxt)) {
+                            return@runCatching
+                        }
                     }
-                }
-                val safBytes = readSafBytes(treeUri, safEntry.documentId) ?: continue
-                val safHash = sha256Hex(safBytes)
-                val prev = previousState.files[relPath]
-                val repoFile = safeResolve(repoDir, relPath)
+                    val safBytes = readSafBytes(treeUri, safEntry.documentId) ?: return@runCatching
+                    val safHash = sha256Hex(safBytes)
+                    val prev = previousState.files[relPath]
+                    val repoFile = safeResolve(repoDir, relPath)
 
-                val repoHash = if (repoFile.exists() && repoFile.isFile) {
-                    sha256Hex(repoFile.readBytes())
-                } else {
-                    null
-                }
+                    val repoHash = if (repoFile.exists() && repoFile.isFile) {
+                        sha256Hex(repoFile.readBytes())
+                    } else {
+                        null
+                    }
 
-                // If folder differs from last synced snapshot AND differs from repo, copy into repo
-                val folderChangedSinceLastSync = prev == null || prev.sha256 != safHash
-                if (folderChangedSinceLastSync && repoHash != safHash) {
-                    repoFile.parentFile?.mkdirs()
-                    repoFile.writeBytes(safBytes)
-                    copiedToRepo++
-                } else if (!repoFile.exists() && prev == null) {
-                    repoFile.parentFile?.mkdirs()
-                    repoFile.writeBytes(safBytes)
-                    copiedToRepo++
+                    // If folder differs from last synced snapshot AND differs from repo, copy into repo
+                    val folderChangedSinceLastSync = prev == null || prev.sha256 != safHash
+                    if (folderChangedSinceLastSync && repoHash != safHash) {
+                        repoFile.parentFile?.mkdirs()
+                        repoFile.writeBytes(safBytes)
+                        copiedToRepo++
+                    } else if (!repoFile.exists() && prev == null) {
+                        repoFile.parentFile?.mkdirs()
+                        repoFile.writeBytes(safBytes)
+                        copiedToRepo++
+                    }
                 }
             }
 
@@ -156,43 +162,45 @@ class LocalFolderBridge(private val context: Context) {
 
             // 1. Copy repo files -> SAF folder if new or changed (and repair stray *.ext.txt duplicates)
             for ((relPath, repoFile) in repoFiles) {
-                val repoBytes = repoFile.readBytes()
-                val repoHash = sha256Hex(repoBytes)
-                var existingSaf = safFiles[relPath]
+                runCatching {
+                    val repoBytes = repoFile.readBytes()
+                    val repoHash = sha256Hex(repoBytes)
+                    val existingSaf = safFiles[relPath]
 
-                if (existingSaf == null) {
-                    val strayTxtPath = "$relPath.txt"
-                    val straySaf = if (!repoFiles.containsKey(strayTxtPath) && relPath.contains('.')) {
-                        safFiles[strayTxtPath]
-                    } else null
+                    if (existingSaf == null) {
+                        val strayTxtPath = "$relPath.txt"
+                        val straySaf = if (!repoFiles.containsKey(strayTxtPath) && relPath.contains('.')) {
+                            safFiles[strayTxtPath]
+                        } else null
 
-                    if (straySaf != null) {
-                        val strayUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, straySaf.documentId)
-                        val renamedUri = runCatching {
-                            DocumentsContract.renameDocument(
-                                context.contentResolver,
-                                strayUri,
-                                relPath.substringAfterLast('/'),
-                            )
-                        }.getOrNull()
-                        if (renamedUri != null) {
-                            val renamedId = DocumentsContract.getDocumentId(renamedUri)
-                            overwriteSafFile(treeUri, renamedId, repoBytes)
-                            copiedToFolder++
-                            continue
-                        } else {
-                            runCatching { DocumentsContract.deleteDocument(context.contentResolver, strayUri) }
+                        if (straySaf != null) {
+                            val strayUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, straySaf.documentId)
+                            val renamedUri = runCatching {
+                                DocumentsContract.renameDocument(
+                                    context.contentResolver,
+                                    strayUri,
+                                    relPath.substringAfterLast('/'),
+                                )
+                            }.getOrNull()
+                            if (renamedUri != null) {
+                                val renamedId = DocumentsContract.getDocumentId(renamedUri)
+                                overwriteSafFile(treeUri, renamedId, repoBytes)
+                                copiedToFolder++
+                                return@runCatching
+                            } else {
+                                runCatching { DocumentsContract.deleteDocument(context.contentResolver, strayUri) }
+                            }
                         }
-                    }
 
-                    writeSafFile(treeUri, relPath, repoBytes)
-                    copiedToFolder++
-                } else {
-                    val safBytes = readSafBytes(treeUri, existingSaf.documentId)
-                    val safHash = safBytes?.let(::sha256Hex)
-                    if (safHash != repoHash) {
-                        overwriteSafFile(treeUri, existingSaf.documentId, repoBytes)
+                        writeSafFile(treeUri, relPath, repoBytes)
                         copiedToFolder++
+                    } else {
+                        val safBytes = readSafBytes(treeUri, existingSaf.documentId)
+                        val safHash = safBytes?.let(::sha256Hex)
+                        if (safHash != repoHash) {
+                            overwriteSafFile(treeUri, existingSaf.documentId, repoBytes)
+                            copiedToFolder++
+                        }
                     }
                 }
             }
@@ -254,24 +262,26 @@ class LocalFolderBridge(private val context: Context) {
             DocumentsContract.Document.COLUMN_MIME_TYPE,
             DocumentsContract.Document.COLUMN_SIZE,
         )
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-            if (idIdx < 0 || nameIdx < 0 || mimeIdx < 0) return
+        runCatching {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                if (idIdx < 0 || nameIdx < 0 || mimeIdx < 0) return@use
 
-            while (cursor.moveToNext()) {
-                val docId = cursor.getString(idIdx) ?: continue
-                val name = cursor.getString(nameIdx) ?: continue
-                if (name == ".git") continue
-                val mime = cursor.getString(mimeIdx).orEmpty()
-                val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
-                val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
-                val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                out[relPath] = SafDocEntry(docId, relPath, isDir, mime, size)
-                if (isDir) {
-                    walkSafDirectory(treeUri, docId, relPath, out)
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(idIdx) ?: continue
+                    val name = cursor.getString(nameIdx) ?: continue
+                    if (name == ".git") continue
+                    val mime = cursor.getString(mimeIdx).orEmpty()
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    out[relPath] = SafDocEntry(docId, relPath, isDir, mime, size)
+                    if (isDir) {
+                        walkSafDirectory(treeUri, docId, relPath, out)
+                    }
                 }
             }
         }
