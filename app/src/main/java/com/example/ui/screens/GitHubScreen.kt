@@ -115,6 +115,7 @@ fun GitHubScreen(
     onCheckDeviceFlowNow: () -> Unit = {},
     onCancelDeviceFlow: () -> Unit,
     onSignOut: () -> Unit,
+    onReconnectGitHub: () -> Unit = { onStartDeviceFlow("") },
     onRefreshRepos: () -> Unit,
     onCloneGitHubRepo: (
         repo: GitHubRepo,
@@ -161,6 +162,19 @@ fun GitHubScreen(
     var repoToEdit by remember { mutableStateOf<GitHubRepo?>(null) }
     var repoToDelete by remember { mutableStateOf<GitHubRepo?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
+    var lastReconnectOpenedCode by rememberSaveable { mutableStateOf("") }
+
+    LaunchedEffect(isSignedIn, githubState.sessionExpired, githubState.activeDeviceCode?.deviceCode) {
+        if (!isSignedIn || !githubState.sessionExpired) return@LaunchedEffect
+        val active = githubState.activeDeviceCode ?: return@LaunchedEffect
+        if (lastReconnectOpenedCode != active.deviceCode) {
+            lastReconnectOpenedCode = active.deviceCode
+            clipboard.setText(AnnotatedString(active.userCode))
+            if (!launchCustomTab(context, active.verificationUri)) {
+                onNotify("Open ${active.verificationUri} in your browser and enter ${active.userCode}")
+            }
+        }
+    }
 
     val connectedByUrl = remember(localRepositories) {
         localRepositories.associateBy { it.remoteUrl.removeSuffix(".git").lowercase() }
@@ -329,7 +343,97 @@ fun GitHubScreen(
                                 }
                             }
 
-                            githubState.error?.let { err ->
+                            if (githubState.sessionExpired) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 10.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Warning,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                "GitHub Session Expired",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                        }
+                                        val activeCode = githubState.activeDeviceCode
+                                        if (activeCode != null) {
+                                            Text(
+                                                "Code copied! Paste in GitHub and tap Continue: ${activeCode.userCode}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            if (githubState.deviceFlowStatusText.isNotBlank()) {
+                                                Text(
+                                                    githubState.deviceFlowStatusText,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = onCheckDeviceFlowNow,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp),
+                                                ) { Text("Check Login") }
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        clipboard.setText(AnnotatedString(activeCode.userCode))
+                                                        if (!launchCustomTab(context, activeCode.verificationUri)) {
+                                                            onNotify("Open ${activeCode.verificationUri} in your browser")
+                                                        }
+                                                    },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp),
+                                                ) { Text("Re-open") }
+                                            }
+                                            TextButton(
+                                                onClick = onCancelDeviceFlow,
+                                                modifier = Modifier
+                                                    .align(Alignment.End)
+                                                    .height(48.dp),
+                                            ) { Text("Cancel") }
+                                        } else {
+                                            Text(
+                                                "Your saved GitHub token expired or was revoked. Reconnect now without losing your local repositories.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = onReconnectGitHub,
+                                                    modifier = Modifier
+                                                        .height(48.dp)
+                                                        .testTag("github_reconnect_session_button"),
+                                                ) { Text("Reconnect") }
+                                                TextButton(
+                                                    onClick = onSignOut,
+                                                    modifier = Modifier.height(48.dp),
+                                                ) { Text("Sign Out") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            githubState.error?.takeIf { !githubState.sessionExpired }?.let { err ->
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer,
                                     shape = RoundedCornerShape(12.dp),
@@ -463,17 +567,25 @@ fun GitHubScreen(
     }
 }
 
-private fun launchCustomTab(context: Context, url: String) {
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-        val extras = Bundle().apply {
-            putBinder("android.support.customtabs.extra.SESSION", null)
+private fun launchCustomTab(context: Context, url: String): Boolean {
+    return runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val extras = Bundle().apply {
+                putBinder("android.support.customtabs.extra.SESSION", null)
+            }
+            putExtras(extras)
+            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            putExtra("androidx.browser.customtabs.extra.COLOR_SCHEME", 2)
+            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF151D30.toInt())
         }
-        putExtras(extras)
-        putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
-        putExtra("androidx.browser.customtabs.extra.COLOR_SCHEME", 2)
-        putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", 0xFF151D30.toInt())
+        context.startActivity(intent)
+        true
+    }.getOrElse {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            true
+        }.getOrDefault(false)
     }
-    context.startActivity(intent)
 }
 
 @Composable
@@ -497,6 +609,8 @@ fun GitHubSignInCard(
     var showFallbackOptions by remember { mutableStateOf(false) }
     var lastOpenedDeviceCode by rememberSaveable { mutableStateOf("") }
 
+    var browserLaunchError by remember { mutableStateOf<String?>(null) }
+
     // Automatically copy code and open GitHub Custom Tab ONCE per generated device code
     // (never re-launch Chrome when user presses Back to return to GitNconnect).
     LaunchedEffect(githubState.activeDeviceCode?.deviceCode) {
@@ -504,8 +618,11 @@ fun GitHubSignInCard(
         if (lastOpenedDeviceCode != active.deviceCode) {
             lastOpenedDeviceCode = active.deviceCode
             clipboard.setText(AnnotatedString(active.userCode))
-            runCatching {
-                launchCustomTab(context, active.verificationUri)
+            val opened = launchCustomTab(context, active.verificationUri)
+            browserLaunchError = if (!opened) {
+                "No browser app found. Open ${active.verificationUri} manually and enter ${active.userCode}."
+            } else {
+                null
             }
         }
     }
@@ -569,7 +686,12 @@ fun GitHubSignInCard(
                                 FilledTonalButton(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(activeCode.userCode))
-                                        launchCustomTab(context, activeCode.verificationUri)
+                                        val opened = launchCustomTab(context, activeCode.verificationUri)
+                                        browserLaunchError = if (!opened) {
+                                            "No browser app found. Open ${activeCode.verificationUri} and enter ${activeCode.userCode}."
+                                        } else {
+                                            null
+                                        }
                                     },
                                     modifier = Modifier
                                         .weight(1f)
@@ -621,6 +743,21 @@ fun GitHubSignInCard(
                     }
                 }
 
+                (githubState.error ?: browserLaunchError)?.let { err ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
                 TextButton(
                     onClick = { showFallbackOptions = !showFallbackOptions },
                     modifier = Modifier.align(Alignment.End),
@@ -660,7 +797,9 @@ fun GitHubSignInCard(
                             FilledTonalButton(
                                 onClick = {
                                     val url = "https://github.com/settings/tokens/new?description=GitNconnect+Android&scopes=repo,read:user,user:email"
-                                    launchCustomTab(context, url)
+                                    if (!launchCustomTab(context, url)) {
+                                        browserLaunchError = "No browser app found to open GitHub token settings."
+                                    }
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {

@@ -32,6 +32,9 @@ data class UserSettings(
     val githubDisplayName: String = "",
     val githubAvatarUrl: String = "",
     val githubScopes: String = "",
+    val githubTokenExpiresAtMs: Long = 0L,
+    val githubRefreshTokenExpiresAtMs: Long = 0L,
+    val githubSessionClientId: String = "",
     val hasCompletedStartupWizard: Boolean = false,
 )
 
@@ -59,6 +62,9 @@ class AppPreferences(private val context: Context) {
         val GITHUB_DISPLAY_NAME = stringPreferencesKey("github_display_name")
         val GITHUB_AVATAR_URL = stringPreferencesKey("github_avatar_url")
         val GITHUB_SCOPES = stringPreferencesKey("github_oauth_scopes")
+        val GITHUB_TOKEN_EXPIRES_AT = androidx.datastore.preferences.core.longPreferencesKey("github_token_expires_at_ms")
+        val GITHUB_REFRESH_EXPIRES_AT = androidx.datastore.preferences.core.longPreferencesKey("github_refresh_expires_at_ms")
+        val GITHUB_SESSION_CLIENT_ID = stringPreferencesKey("github_session_client_id")
         val STARTUP_WIZARD_DONE = booleanPreferencesKey("startup_wizard_done")
         val PENDING_DF_CLIENT_ID = stringPreferencesKey("pending_df_client_id")
         val PENDING_DF_DEVICE_CODE = stringPreferencesKey("pending_df_device_code")
@@ -85,6 +91,9 @@ class AppPreferences(private val context: Context) {
             githubDisplayName = prefs[Keys.GITHUB_DISPLAY_NAME] ?: "",
             githubAvatarUrl = prefs[Keys.GITHUB_AVATAR_URL] ?: "",
             githubScopes = prefs[Keys.GITHUB_SCOPES] ?: "",
+            githubTokenExpiresAtMs = prefs[Keys.GITHUB_TOKEN_EXPIRES_AT] ?: 0L,
+            githubRefreshTokenExpiresAtMs = prefs[Keys.GITHUB_REFRESH_EXPIRES_AT] ?: 0L,
+            githubSessionClientId = prefs[Keys.GITHUB_SESSION_CLIENT_ID] ?: "",
             hasCompletedStartupWizard = prefs[Keys.STARTUP_WIZARD_DONE] ?: false,
         )
     }
@@ -114,6 +123,12 @@ class AppPreferences(private val context: Context) {
             prefs[Keys.PENDING_DF_VERIFY_URI] = record.verificationUri
             prefs[Keys.PENDING_DF_EXPIRES_AT] = record.expiresAtMs
             prefs[Keys.PENDING_DF_INTERVAL] = record.intervalSeconds
+        }
+    }
+
+    suspend fun updatePendingDeviceFlowInterval(intervalSeconds: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.PENDING_DF_INTERVAL] = intervalSeconds.coerceAtLeast(5)
         }
     }
 
@@ -190,12 +205,29 @@ class AppPreferences(private val context: Context) {
         }
     }
 
+    suspend fun saveGitHubTokenMetadata(
+        accessTokenExpiresAtMs: Long,
+        refreshTokenExpiresAtMs: Long,
+        sessionClientId: String,
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GITHUB_TOKEN_EXPIRES_AT] = accessTokenExpiresAtMs
+            prefs[Keys.GITHUB_REFRESH_EXPIRES_AT] = refreshTokenExpiresAtMs
+            if (sessionClientId.isNotBlank()) {
+                prefs[Keys.GITHUB_SESSION_CLIENT_ID] = sessionClientId.trim()
+            }
+        }
+    }
+
     suspend fun clearGitHubProfile() {
         context.dataStore.edit { prefs ->
             prefs[Keys.GITHUB_LOGIN] = ""
             prefs[Keys.GITHUB_DISPLAY_NAME] = ""
             prefs[Keys.GITHUB_AVATAR_URL] = ""
             prefs[Keys.GITHUB_SCOPES] = ""
+            prefs.remove(Keys.GITHUB_TOKEN_EXPIRES_AT)
+            prefs.remove(Keys.GITHUB_REFRESH_EXPIRES_AT)
+            prefs.remove(Keys.GITHUB_SESSION_CLIENT_ID)
         }
     }
 

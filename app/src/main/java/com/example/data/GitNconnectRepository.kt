@@ -43,6 +43,7 @@ import com.example.github.GitHubApiClient
 import com.example.github.GitHubArtifact
 import com.example.github.GitHubDeviceCode
 import com.example.github.GitHubIssue
+import com.example.github.GitHubOAuthToken
 import com.example.github.GitHubPullRequest
 import com.example.github.GitHubRepo
 import com.example.github.GitHubUser
@@ -54,7 +55,12 @@ import com.example.sync.LocalFolderBridge
 import com.example.sync.SyncScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -90,6 +96,10 @@ class GitNconnectRepository(private val context: Context) {
     val localModels: Flow<List<LocalModelEntity>> = localModelDao.observeAll()
     val sshKeys: Flow<List<SshKeyEntity>> = sshKeyDao.observeAll()
     val settings: Flow<UserSettings> = prefs.settings
+
+    private val refreshMutex = Mutex()
+    private val _sessionExpired = MutableStateFlow(false)
+    val sessionExpired: StateFlow<Boolean> = _sessionExpired.asStateFlow()
 
     suspend fun ensureDefaultsSeeded() {
         val existing = aiProviderDao.getAllOnce()
@@ -156,10 +166,215 @@ class GitNconnectRepository(private val context: Context) {
     // --- GitHub Auth & Repo Management ---
 
     suspend fun signInWithGitHubToken(token: String): Result<GitHubUser> {
-        val res = githubApi.fetchAuthenticatedUser(token)
+        val clean = token.trim()
+        val res = githubApi.fetchAuthenticatedUser(clean)
         res.onSuccess { user ->
-            vault.putSecret(KEY_GITHUB_TOKEN, token.trim())
+            saveGitHubOAuthToken(
+                oauthToken = GitHubOAuthToken(
+                    accessToken = clean,
+                    scope = user.grantedScopes,
+                ),
+                sessionClientId = "",
+                clearRefreshToken = true,
+            )
             prefs.clearPendingDeviceFlow()
+            prefs.saveGitHubProfile(
+                login = user.login,
+                displayName = user.name,
+                email = user.email,
+                avatarUrl = user.avatarUrl,
+                scopes = user.grantedScopes,
+            )
+            _sessionExpired.value = false
+        }
+        return res
+    }
+
+    /**
+     * Completes Device Flow / OAuth code sign-in.
+     * Saves the access token + refresh token + expiry timestamps synchronously BEFORE fetching
+     * /user so a brief network drop when returning from Chrome Custom Tab never discards a valid login.
+     */
+    suspend fun completeOAuthSignIn(
+        oauthToken: GitHubOAuthToken,
+        sessionClientId: String,
+    ): Result<GitHubUser> {
+        saveGitHubOAuthToken(
+            oauthToken = oauthToken,
+            sessionClientId = sessionClientId,
+            clearRefreshToken = false,
+        )
+        prefs.clearPendingDeviceFlow()
+        _sessionExpired.value = false
+
+        val userRes = githubApi.fetchAuthenticatedUser(oauthToken.accessToken)
+        userRes.onSuccess { user ->
+            val effectiveScopes = user.grantedScopes.ifBlank { oauthToken.scope }
+            prefs.saveGitHubProfile(
+                login = user.login,
+                displayName = user.name,
+                email = user.email,
+                avatarUrl = user.avatarUrl,
+                scopes = effectiveScopes,
+            )
+        }.onFailure { err ->
+            // If /user succeeded only after retry or failed transiently, still keep the token saved
+            // and avoid wiping the session.
+            if (GitHubApiClient.isUnauthorizedError(err)) {
+                _sessionExpired.value = true
+            }
+        }
+        return userRes
+    }
+
+    private suspend fun saveGitHubOAuthToken(
+        oauthToken: GitHubOAuthToken,
+        sessionClientId: String,
+        clearRefreshToken: Boolean,
+    ) {
+        val now = System.currentTimeMillis()
+        vault.putSecret(KEY_GITHUB_TOKEN, oauthToken.accessToken.trim())
+        if (oauthToken.refreshToken.isNotBlank()) {
+            vault.putSecret(KEY_GITHUB_REFRESH_TOKEN, oauthToken.refreshToken.trim())
+        } else if (clearRefreshToken) {
+            vault.removeSecret(KEY_GITHUB_REFRESH_TOKEN)
+        }
+        val accessExpiresAt = if (oauthToken.expiresInSeconds > 0L) {
+            now + oauthToken.expiresInSeconds * 1000L
+        } else {
+            0L
+        }
+        val refreshExpiresAt = if (oauthToken.refreshTokenExpiresInSeconds > 0L) {
+            now + oauthToken.refreshTokenExpiresInSeconds * 1000L
+        } else if (clearRefreshToken) {
+            0L
+        } else {
+            prefs.settings.first().githubRefreshTokenExpiresAtMs
+        }
+        val effectiveClientId = if (clearRefreshToken) "" else sessionClientId.trim()
+        prefs.saveGitHubTokenMetadata(
+            accessTokenExpiresAtMs = accessExpiresAt,
+            refreshTokenExpiresAtMs = refreshExpiresAt,
+            sessionClientId = effectiveClientId,
+        )
+    }
+
+    suspend fun getValidGitHubToken(forceRefresh: Boolean = false): String {
+        val currentToken = vault.getSecret(KEY_GITHUB_TOKEN)
+        val refreshToken = vault.getSecret(KEY_GITHUB_REFRESH_TOKEN)
+        val userSettings = prefs.settings.first()
+        val now = System.currentTimeMillis()
+        val expiresAt = userSettings.githubTokenExpiresAtMs
+        val isExpiringSoon = expiresAt > 0L && (expiresAt - TOKEN_REFRESH_BUFFER_MS) <= now
+        val shouldRefresh = refreshToken.isNotBlank() && (forceRefresh || currentToken.isBlank() || isExpiringSoon)
+
+        if (shouldRefresh) {
+            val refreshed = refreshGitHubSession(userSettings, refreshToken, forceRefresh)
+            if (refreshed.isSuccess) {
+                return refreshed.getOrThrow()
+            }
+            val err = refreshed.exceptionOrNull()
+            if (GitHubApiClient.isUnauthorizedError(err)) {
+                _sessionExpired.value = true
+                return ""
+            }
+            // Transient network error during proactive refresh: keep using current token if present.
+            if (currentToken.isNotBlank() && !forceRefresh) {
+                return currentToken
+            }
+            return currentToken
+        }
+
+        return currentToken
+    }
+
+    private suspend fun refreshGitHubSession(
+        userSettings: UserSettings,
+        knownRefreshToken: String,
+        forceRefresh: Boolean,
+    ): Result<String> = refreshMutex.withLock {
+        val latestSettings = prefs.settings.first()
+        val latestAccess = vault.getSecret(KEY_GITHUB_TOKEN)
+        val latestRefresh = vault.getSecret(KEY_GITHUB_REFRESH_TOKEN).ifBlank { knownRefreshToken }
+        val now = System.currentTimeMillis()
+        val stillFresh = latestAccess.isNotBlank() &&
+            latestSettings.githubTokenExpiresAtMs > 0L &&
+            (latestSettings.githubTokenExpiresAtMs - TOKEN_REFRESH_BUFFER_MS) > now
+        if (!forceRefresh && stillFresh) {
+            return@withLock Result.success(latestAccess)
+        }
+        if (latestRefresh.isBlank()) {
+            return@withLock Result.failure(IllegalStateException("No refresh token available"))
+        }
+        val clientId = latestSettings.githubSessionClientId
+            .ifBlank { latestSettings.githubOAuthClientId }
+            .ifBlank { AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID }
+        val clientSecret = configuredGitHubClientSecret()
+        val refreshRes = githubApi.refreshAccessToken(
+            clientId = clientId,
+            clientSecret = clientSecret,
+            refreshToken = latestRefresh,
+        )
+        refreshRes.fold(
+            onSuccess = { newToken ->
+                saveGitHubOAuthToken(
+                    oauthToken = newToken.copy(
+                        refreshToken = newToken.refreshToken.ifBlank { latestRefresh },
+                    ),
+                    sessionClientId = clientId,
+                    clearRefreshToken = false,
+                )
+                _sessionExpired.value = false
+                Result.success(newToken.accessToken)
+            },
+            onFailure = { err ->
+                if (GitHubApiClient.isUnauthorizedError(err)) {
+                    _sessionExpired.value = true
+                }
+                Result.failure(err)
+            },
+        )
+    }
+
+    suspend fun <T> withGitHubToken(block: suspend (token: String) -> Result<T>): Result<T> {
+        val token = getValidGitHubToken(forceRefresh = false)
+        if (token.isBlank()) {
+            if (prefs.settings.first().githubLogin.isNotBlank()) {
+                _sessionExpired.value = true
+            }
+            return Result.failure(IllegalStateException("GitHub session expired. Please reconnect your account."))
+        }
+        val firstRes = block(token)
+        if (firstRes.isSuccess) {
+            _sessionExpired.value = false
+            return firstRes
+        }
+        val err = firstRes.exceptionOrNull()
+        if (GitHubApiClient.isUnauthorizedError(err)) {
+            if (vault.hasReadableSecret(KEY_GITHUB_REFRESH_TOKEN)) {
+                val refreshed = getValidGitHubToken(forceRefresh = true)
+                if (refreshed.isNotBlank() && refreshed != token) {
+                    val retryRes = block(refreshed)
+                    if (retryRes.isSuccess) {
+                        _sessionExpired.value = false
+                        return retryRes
+                    }
+                    if (GitHubApiClient.isUnauthorizedError(retryRes.exceptionOrNull())) {
+                        _sessionExpired.value = true
+                    }
+                    return retryRes
+                }
+            }
+            _sessionExpired.value = true
+        }
+        return firstRes
+    }
+
+    suspend fun refreshGitHubUserScopes(): Result<GitHubUser> {
+        val res = withGitHubToken { token ->
+            githubApi.fetchAuthenticatedUser(token)
+        }
+        res.onSuccess { user ->
             prefs.saveGitHubProfile(
                 login = user.login,
                 displayName = user.name,
@@ -171,42 +386,38 @@ class GitNconnectRepository(private val context: Context) {
         return res
     }
 
-    suspend fun refreshGitHubUserScopes() {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return
-        githubApi.fetchAuthenticatedUser(token).onSuccess { user ->
-            prefs.saveGitHubScopes(user.grantedScopes)
-        }
-    }
-
     suspend fun signOutGitHub() {
         vault.removeSecret(KEY_GITHUB_TOKEN)
+        vault.removeSecret(KEY_GITHUB_REFRESH_TOKEN)
         prefs.clearPendingDeviceFlow()
         prefs.clearGitHubProfile()
+        _sessionExpired.value = false
     }
 
-    fun hasGitHubSession(): Boolean = vault.hasSecret(KEY_GITHUB_TOKEN)
+    fun hasGitHubSession(): Boolean =
+        vault.hasReadableSecret(KEY_GITHUB_TOKEN) || vault.hasReadableSecret(KEY_GITHUB_REFRESH_TOKEN)
+
+    fun hasRefreshToken(): Boolean = vault.hasReadableSecret(KEY_GITHUB_REFRESH_TOKEN)
+
+    fun markSessionExpired(expired: Boolean) {
+        _sessionExpired.value = expired
+    }
 
     val pendingDeviceFlow: Flow<PendingDeviceFlowRecord?> = prefs.pendingDeviceFlow
 
     suspend fun savePendingDeviceFlow(record: PendingDeviceFlowRecord) = prefs.savePendingDeviceFlow(record)
+    suspend fun updatePendingDeviceFlowInterval(intervalSeconds: Int) = prefs.updatePendingDeviceFlowInterval(intervalSeconds)
     suspend fun clearPendingDeviceFlow() = prefs.clearPendingDeviceFlow()
 
-    suspend fun fetchAllGitHubRepos(): Result<List<GitHubRepo>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.fetchAllRepositories(token)
-    }
+    suspend fun fetchAllGitHubRepos(): Result<List<GitHubRepo>> =
+        withGitHubToken { token -> githubApi.fetchAllRepositories(token) }
 
     suspend fun createGitHubRepository(
         name: String,
         description: String,
         isPrivate: Boolean,
-    ): Result<GitHubRepo> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.createRepository(token, name, description, isPrivate, autoInit = true)
-    }
+    ): Result<GitHubRepo> =
+        withGitHubToken { token -> githubApi.createRepository(token, name, description, isPrivate, autoInit = true) }
 
     suspend fun updateGitHubRepository(
         owner: String,
@@ -220,59 +431,43 @@ class GitNconnectRepository(private val context: Context) {
         hasWiki: Boolean,
         archived: Boolean,
         topics: List<String>,
-    ): Result<GitHubRepo> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.updateRepository(
-            token = token,
-            owner = owner,
-            currentRepoName = currentRepoName,
-            newName = newName,
-            description = description,
-            homepage = homepage,
-            isPrivate = isPrivate,
-            defaultBranch = defaultBranch,
-            hasIssues = hasIssues,
-            hasWiki = hasWiki,
-            archived = archived,
-            topics = topics,
-        )
-    }
+    ): Result<GitHubRepo> =
+        withGitHubToken { token ->
+            githubApi.updateRepository(
+                token = token,
+                owner = owner,
+                currentRepoName = currentRepoName,
+                newName = newName,
+                description = description,
+                homepage = homepage,
+                isPrivate = isPrivate,
+                defaultBranch = defaultBranch,
+                hasIssues = hasIssues,
+                hasWiki = hasWiki,
+                archived = archived,
+                topics = topics,
+            )
+        }
 
-    suspend fun deleteGitHubRepository(owner: String, repoName: String): Result<Unit> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.deleteRepository(token, owner, repoName)
-    }
+    suspend fun deleteGitHubRepository(owner: String, repoName: String): Result<Unit> =
+        withGitHubToken { token -> githubApi.deleteRepository(token, owner, repoName) }
 
-    suspend fun setGitHubRepoStarred(owner: String, repoName: String, starred: Boolean): Result<Unit> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.setRepositoryStarred(token, owner, repoName, starred)
-    }
+    suspend fun setGitHubRepoStarred(owner: String, repoName: String, starred: Boolean): Result<Unit> =
+        withGitHubToken { token -> githubApi.setRepositoryStarred(token, owner, repoName, starred) }
 
-    suspend fun listGitHubIssues(owner: String, repoName: String): Result<List<GitHubIssue>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.listIssues(token, owner, repoName)
-    }
+    suspend fun listGitHubIssues(owner: String, repoName: String): Result<List<GitHubIssue>> =
+        withGitHubToken { token -> githubApi.listIssues(token, owner, repoName) }
 
     suspend fun createGitHubIssue(
         owner: String,
         repoName: String,
         title: String,
         body: String,
-    ): Result<GitHubIssue> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.createIssue(token, owner, repoName, title, body)
-    }
+    ): Result<GitHubIssue> =
+        withGitHubToken { token -> githubApi.createIssue(token, owner, repoName, title, body) }
 
-    suspend fun listGitHubPullRequests(owner: String, repoName: String): Result<List<GitHubPullRequest>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubApi.listPullRequests(token, owner, repoName)
-    }
+    suspend fun listGitHubPullRequests(owner: String, repoName: String): Result<List<GitHubPullRequest>> =
+        withGitHubToken { token -> githubApi.listPullRequests(token, owner, repoName) }
 
     suspend fun requestGitHubDeviceCode(clientId: String): Result<GitHubDeviceCode> {
         val cleanId = clientId.trim()
@@ -298,61 +493,37 @@ class GitNconnectRepository(private val context: Context) {
 
     // --- GitHub Actions (APK Builds) ---
 
-    suspend fun listRepoBranches(owner: String, repo: String): Result<List<String>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.listBranches(token, owner, repo)
-    }
+    suspend fun listRepoBranches(owner: String, repo: String): Result<List<String>> =
+        withGitHubToken { token -> githubActions.listBranches(token, owner, repo) }
 
-    suspend fun listRepoWorkflows(owner: String, repo: String): Result<List<GitHubWorkflow>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.listWorkflows(token, owner, repo)
-    }
+    suspend fun listRepoWorkflows(owner: String, repo: String): Result<List<GitHubWorkflow>> =
+        withGitHubToken { token -> githubActions.listWorkflows(token, owner, repo) }
 
-    suspend fun listRepoWorkflowRuns(owner: String, repo: String): Result<List<GitHubWorkflowRun>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.listWorkflowRuns(token, owner, repo)
-    }
+    suspend fun listRepoWorkflowRuns(owner: String, repo: String): Result<List<GitHubWorkflowRun>> =
+        withGitHubToken { token -> githubActions.listWorkflowRuns(token, owner, repo) }
 
-    suspend fun listRunJobs(owner: String, repo: String, runId: Long): Result<List<GitHubWorkflowJob>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.listRunJobs(token, owner, repo, runId)
-    }
+    suspend fun listRunJobs(owner: String, repo: String, runId: Long): Result<List<GitHubWorkflowJob>> =
+        withGitHubToken { token -> githubActions.listRunJobs(token, owner, repo, runId) }
 
-    suspend fun listRunArtifacts(owner: String, repo: String, runId: Long): Result<List<GitHubArtifact>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.listRunArtifacts(token, owner, repo, runId)
-    }
+    suspend fun listRunArtifacts(owner: String, repo: String, runId: Long): Result<List<GitHubArtifact>> =
+        withGitHubToken { token -> githubActions.listRunArtifacts(token, owner, repo, runId) }
 
     suspend fun dispatchRepoWorkflow(
         owner: String,
         repo: String,
         workflowId: Long,
         ref: String,
-    ): Result<Unit> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.dispatchWorkflow(token, owner, repo, workflowId, ref)
-    }
+    ): Result<Unit> =
+        withGitHubToken { token -> githubActions.dispatchWorkflow(token, owner, repo, workflowId, ref) }
 
-    suspend fun rerunRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.rerunWorkflow(token, owner, repo, runId)
-    }
+    suspend fun rerunRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> =
+        withGitHubToken { token -> githubActions.rerunWorkflow(token, owner, repo, runId) }
 
-    suspend fun cancelRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.cancelWorkflowRun(token, owner, repo, runId)
-    }
+    suspend fun cancelRepoWorkflow(owner: String, repo: String, runId: Long): Result<Unit> =
+        withGitHubToken { token -> githubActions.cancelWorkflowRun(token, owner, repo, runId) }
 
     suspend fun detectRepoProjectType(owner: String, repo: String, branch: String): ApkProjectType {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
+        val token = getValidGitHubToken()
         if (token.isBlank()) return ApkProjectType.ANDROID_GRADLE
         return githubActions.detectProjectType(token, owner, repo, branch)
     }
@@ -362,22 +533,17 @@ class GitNconnectRepository(private val context: Context) {
         repo: String,
         branch: String,
         projectType: ApkProjectType,
-    ): Result<String> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.commitApkBuildWorkflow(token, owner, repo, branch, projectType)
-    }
+    ): Result<String> =
+        withGitHubToken { token -> githubActions.commitApkBuildWorkflow(token, owner, repo, branch, projectType) }
 
     suspend fun scanRepoForWorkflowAi(
         owner: String,
         repo: String,
         fullName: String,
         branch: String,
-    ): Result<ProjectManifestSnapshot> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+    ): Result<ProjectManifestSnapshot> = withGitHubToken { token ->
         val tree = githubActions.listRepoFileTree(token, owner, repo, branch)
-            .getOrElse { return Result.failure(it) }
+            .getOrElse { return@withGitHubToken Result.failure(it) }
         val keyPaths = WorkflowAiEngine.selectKeyManifestPaths(tree)
         val contents = linkedMapOf<String, String>()
         for (path in keyPaths) {
@@ -386,7 +552,7 @@ class GitNconnectRepository(private val context: Context) {
                 contents[path] = text
             }
         }
-        return Result.success(
+        Result.success(
             ProjectManifestSnapshot(
                 repoFullName = fullName,
                 branch = branch,
@@ -402,10 +568,8 @@ class GitNconnectRepository(private val context: Context) {
         branch: String,
         fileName: String,
         yamlContent: String,
-    ): Result<String> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
-        return githubActions.commitCustomWorkflowFile(
+    ): Result<String> = withGitHubToken { token ->
+        githubActions.commitCustomWorkflowFile(
             token = token,
             owner = owner,
             repo = repo,
@@ -420,11 +584,9 @@ class GitNconnectRepository(private val context: Context) {
         fallbackOwner: String = "",
         fallbackRepo: String = "",
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
-    ): Result<List<SavedApkResult>> {
-        val token = vault.getSecret(KEY_GITHUB_TOKEN)
-        if (token.isBlank()) return Result.failure(IllegalStateException("Not signed in to GitHub"))
+    ): Result<List<SavedApkResult>> = withGitHubToken { token ->
         val tempZip = File(context.cacheDir, "gh_artifact_${artifact.id}.zip")
-        return githubActions.downloadArtifactZip(
+        githubActions.downloadArtifactZip(
             token = token,
             archiveDownloadUrl = artifact.archiveDownloadUrl,
             destZipFile = tempZip,
@@ -471,8 +633,8 @@ class GitNconnectRepository(private val context: Context) {
             )
         }
         val tokenRes = githubApi.exchangeAuthorizationCode(clientId, secret, code)
-        val token = tokenRes.getOrElse { return Result.failure(it) }
-        return signInWithGitHubToken(token)
+        val oauthToken = tokenRes.getOrElse { return Result.failure(it) }
+        return completeOAuthSignIn(oauthToken, clientId)
     }
 
     // --- Local Storage Folder (SAF) Linking ---
@@ -664,7 +826,7 @@ class GitNconnectRepository(private val context: Context) {
 
         val effectiveUser = username.trim().ifBlank { userSettings.githubLogin }
         val effectiveToken = token.ifBlank {
-            if (cleanUrl.contains("github.com", ignoreCase = true)) vault.getSecret(KEY_GITHUB_TOKEN) else ""
+            if (cleanUrl.contains("github.com", ignoreCase = true)) getValidGitHubToken() else ""
         }
 
         val status = gitEngine.cloneRepository(
@@ -896,13 +1058,13 @@ class GitNconnectRepository(private val context: Context) {
         return result
     }
 
-    private fun resolveCredentials(repo: RepositoryEntity, userSettings: UserSettings): Pair<String, String> {
+    private suspend fun resolveCredentials(repo: RepositoryEntity, userSettings: UserSettings): Pair<String, String> {
         val repoToken = vault.getSecret(repo.credentialRef)
         if (repoToken.isNotBlank()) {
             return repo.username.ifBlank { userSettings.githubLogin } to repoToken
         }
         if (repo.remoteUrl.contains("github.com", ignoreCase = true)) {
-            val ghToken = vault.getSecret(KEY_GITHUB_TOKEN)
+            val ghToken = getValidGitHubToken()
             if (ghToken.isNotBlank()) {
                 return repo.username.ifBlank { userSettings.githubLogin } to ghToken
             }
@@ -1311,6 +1473,8 @@ class GitNconnectRepository(private val context: Context) {
 
     companion object {
         private const val KEY_GITHUB_TOKEN = "global_github_oauth_pat"
+        private const val KEY_GITHUB_REFRESH_TOKEN = "global_github_oauth_refresh_token"
         private const val KEY_GITHUB_CLIENT_SECRET = "global_github_oauth_client_secret"
+        private const val TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000L
     }
 }

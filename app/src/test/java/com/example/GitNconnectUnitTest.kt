@@ -276,6 +276,71 @@ class GitNconnectUnitTest {
         )
     }
 
+    @Test
+    fun gitHubApiClient_parsesOAuthTokensAndClassifiesAuthErrors() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val expiringObj = json.parseToJsonElement(
+            """
+            {
+              "access_token": "ghu_sample_access",
+              "refresh_token": "ghr_sample_refresh",
+              "expires_in": 28800,
+              "refresh_token_expires_in": 15897600,
+              "scope": "repo workflow"
+            }
+            """.trimIndent(),
+        ) as kotlinx.serialization.json.JsonObject
+        val parsed = com.example.github.GitHubApiClient.parseOAuthTokenResponse(expiringObj)
+        assertEquals("ghu_sample_access", parsed?.accessToken)
+        assertEquals("ghr_sample_refresh", parsed?.refreshToken)
+        assertEquals(28800L, parsed?.expiresInSeconds)
+        assertEquals(15897600L, parsed?.refreshTokenExpiresInSeconds)
+        assertEquals("repo workflow", parsed?.scope)
+
+        val nonExpiringObj = json.parseToJsonElement(
+            """{"access_token":"gho_plain","scope":"repo"}""",
+        ) as kotlinx.serialization.json.JsonObject
+        val plain = com.example.github.GitHubApiClient.parseOAuthTokenResponse(nonExpiringObj)
+        assertEquals("gho_plain", plain?.accessToken)
+        assertEquals("", plain?.refreshToken)
+        assertEquals(0L, plain?.expiresInSeconds)
+
+        val missingObj = json.parseToJsonElement("""{"error":"authorization_pending"}""")
+            as kotlinx.serialization.json.JsonObject
+        assertEquals(null, com.example.github.GitHubApiClient.parseOAuthTokenResponse(missingObj))
+
+        assertTrue(
+            com.example.github.GitHubApiClient.isUnauthorizedError(
+                com.example.github.GitHubAuthException(401, "Bad credentials"),
+            ),
+        )
+        assertTrue(
+            com.example.github.GitHubApiClient.isUnauthorizedError(
+                IllegalStateException("Failed to load workflows (HTTP 401): Bad credentials"),
+            ),
+        )
+        assertFalse(
+            com.example.github.GitHubApiClient.isUnauthorizedError(
+                java.net.SocketTimeoutException("timeout"),
+            ),
+        )
+        assertTrue(
+            com.example.github.GitHubApiClient.isTransientNetworkError(
+                java.net.UnknownHostException("Unable to resolve host"),
+            ),
+        )
+        assertTrue(
+            com.example.github.GitHubApiClient.isTransientNetworkError(
+                com.example.github.GitHubAuthException(503, "Service unavailable"),
+            ),
+        )
+        assertFalse(
+            com.example.github.GitHubApiClient.isTransientNetworkError(
+                com.example.github.GitHubAuthException(401, "Bad credentials"),
+            ),
+        )
+    }
+
     private fun buildTestGgufHeader(
         architecture: String,
         modelName: String,

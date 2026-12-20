@@ -468,6 +468,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onCheckDeviceFlowNow = viewModel::pollDeviceFlowImmediately,
                     onCancelDeviceFlow = viewModel::cancelGitHubDeviceFlow,
                     onSignOut = viewModel::signOutGitHub,
+                    onReconnectGitHub = { viewModel.reconnectGitHub() },
                     onRefreshRepos = viewModel::refreshGitHubRepos,
                     onCloneGitHubRepo = { ghRepo, folderUri, autoSync ->
                         viewModel.cloneRemoteRepo(
@@ -532,8 +533,9 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onCancelWorkflow = viewModel::cancelActionsWorkflow,
                     onDownloadArtifact = viewModel::downloadArtifactApk,
                     onOpenGitHubTab = { navigateTopLevel(GitHubRoute) },
+                    sessionExpired = githubState.sessionExpired,
                     onReconnectGitHub = {
-                        viewModel.signOutGitHub()
+                        viewModel.reconnectGitHub()
                         navigateTopLevel(GitHubRoute)
                     },
                     onSelectAiTarget = viewModel::selectAiWorkflowTarget,

@@ -11,35 +11,49 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Stores user-provided Git PATs, OAuth tokens, and optional AI API keys locally
- * encrypted with an AndroidKeyStore AES-GCM key. Credentials are never logged.
+ * Stores user-provided Git PATs, OAuth tokens, refresh tokens, and optional AI API keys locally
+ * encrypted with an AndroidKeyStore AES-GCM key. Uses synchronous commits and locking so tokens
+ * survive process death and concurrent background syncs without silent loss.
  */
 class SecretVault(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun putSecret(key: String, value: String) {
-        if (value.isBlank()) {
-            removeSecret(key)
-            return
+        if (key.isBlank()) return
+        synchronized(vaultLock) {
+            if (value.isBlank()) {
+                prefs.edit().remove(key).commit()
+                return
+            }
+            val encoded = encrypt(value)
+            prefs.edit().putString(key, encoded).commit()
         }
-        val encoded = encrypt(value)
-        prefs.edit().putString(key, encoded).apply()
     }
 
     fun getSecret(key: String): String {
         if (key.isBlank()) return ""
-        val stored = prefs.getString(key, null) ?: return ""
-        return decrypt(stored)
+        return synchronized(vaultLock) {
+            val stored = prefs.getString(key, null) ?: return@synchronized ""
+            decrypt(stored)
+        }
     }
 
+    /** Returns true if a non-blank entry exists on disk (even if decryption fails). */
     fun hasSecret(key: String): Boolean {
         if (key.isBlank()) return false
-        return !prefs.getString(key, null).isNullOrBlank()
+        return synchronized(vaultLock) {
+            !prefs.getString(key, null).isNullOrBlank()
+        }
     }
+
+    /** Returns true only when the stored entry exists and decrypts to a non-blank value. */
+    fun hasReadableSecret(key: String): Boolean = getSecret(key).isNotBlank()
 
     fun removeSecret(key: String) {
         if (key.isBlank()) return
-        prefs.edit().remove(key).apply()
+        synchronized(vaultLock) {
+            prefs.edit().remove(key).commit()
+        }
     }
 
     private fun encrypt(plainText: String): String {
@@ -71,7 +85,7 @@ class SecretVault(context: Context) {
                     if (parts.size != 2) return ""
                     val iv = Base64.decode(parts[0], Base64.NO_WRAP)
                     val cipherBytes = Base64.decode(parts[1], Base64.NO_WRAP)
-                    val secretKey = getOrCreateAesKey() ?: return ""
+                    val secretKey = getExistingAesKey() ?: return ""
                     val cipher = Cipher.getInstance(TRANSFORMATION)
                     cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
                     String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
@@ -87,10 +101,18 @@ class SecretVault(context: Context) {
         }
     }
 
-    private fun getOrCreateAesKey(): SecretKey? {
+    private fun getExistingAesKey(): SecretKey? {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getOrCreateAesKey(): SecretKey? {
+        return try {
+            val existing = getExistingAesKey()
             if (existing != null) return existing
 
             val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -110,6 +132,7 @@ class SecretVault(context: Context) {
     }
 
     companion object {
+        private val vaultLock = Any()
         private const val PREFS_NAME = "gitnconnect_secret_vault"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "gitnconnect_vault_aes256"

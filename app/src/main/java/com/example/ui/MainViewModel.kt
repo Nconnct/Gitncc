@@ -98,6 +98,7 @@ data class GitHubUiState(
     val isLoading: Boolean = false,
     val repos: List<GitHubRepo> = emptyList(),
     val error: String? = null,
+    val sessionExpired: Boolean = false,
     val activeDeviceCode: GitHubDeviceCode? = null,
     val isPollingDeviceFlow: Boolean = false,
     val deviceFlowStatusText: String = "",
@@ -193,19 +194,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var actionsPollJob: Job? = null
     private var activePendingDeviceFlow: PendingDeviceFlowRecord? = null
     private var pendingOAuthState: String? = null
+    private var isCompletingDeviceFlow: Boolean = false
 
     init {
         viewModelScope.launch {
+            repository.sessionExpired.collect { expired ->
+                _githubState.update { it.copy(sessionExpired = expired) }
+            }
+        }
+        viewModelScope.launch {
             repository.ensureDefaultsSeeded()
             val s = repository.settings.first()
-            if (s.githubLogin.isNotBlank() && repository.hasGitHubSession()) {
-                repository.refreshGitHubUserScopes()
-                refreshGitHubRepos()
+            if (s.githubLogin.isNotBlank()) {
+                if (repository.hasGitHubSession()) {
+                    val scopeRes = repository.refreshGitHubUserScopes()
+                    if (scopeRes.isSuccess || !GitHubApiClient.isUnauthorizedError(scopeRes.exceptionOrNull())) {
+                        refreshGitHubRepos()
+                    } else {
+                        _githubState.update {
+                            it.copy(
+                                isLoading = false,
+                                sessionExpired = true,
+                                error = "GitHub session expired. Tap Reconnect to sign in again.",
+                            )
+                        }
+                    }
+                } else {
+                    repository.markSessionExpired(true)
+                    _githubState.update {
+                        it.copy(
+                            isLoading = false,
+                            sessionExpired = true,
+                            error = "Stored GitHub credentials are unavailable on this device. Tap Reconnect to sign in again.",
+                        )
+                    }
+                }
             } else {
-                // Resume any unfinished device flow if Android killed the process while user was in Chrome
-                val pending = repository.pendingDeviceFlow.first()
-                if (pending != null) {
-                    resumeDeviceFlowPolling(pending, pollImmediately = true)
+                // If an OAuth token was saved earlier but /user previously failed offline, recover it now.
+                if (repository.hasGitHubSession()) {
+                    repository.refreshGitHubUserScopes().onSuccess {
+                        refreshGitHubRepos()
+                    }
+                } else {
+                    // Resume any unfinished device flow if Android killed the process while user was in Chrome
+                    val pending = repository.pendingDeviceFlow.first()
+                    if (pending != null) {
+                        resumeDeviceFlowPolling(pending, pollImmediately = true)
+                    }
                 }
             }
         }
@@ -240,11 +275,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _githubState.update { it.copy(isLoading = true, error = null) }
                 repository.exchangeGitHubOAuthCode(code)
                     .onSuccess { user ->
+                        _githubState.update { it.copy(sessionExpired = false, error = null) }
                         emitMessage("Signed in to GitHub as @${user.login}")
                         refreshGitHubRepos()
                     }
                     .onFailure { err ->
-                        val msg = err.message ?: "GitHub OAuth exchange failed"
+                        val msg = if (GitHubApiClient.isTransientNetworkError(err) && repository.hasGitHubSession()) {
+                            "Signed in! Network paused while loading your profile — pull to refresh when online."
+                        } else {
+                            err.message ?: "GitHub OAuth exchange failed"
+                        }
                         _githubState.update { it.copy(isLoading = false, error = msg) }
                         emitMessage(msg)
                     }
@@ -264,6 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _githubState.update { it.copy(isLoading = true, error = null) }
             repository.signInWithGitHubToken(token)
                 .onSuccess { user ->
+                    _githubState.update { it.copy(sessionExpired = false, error = null) }
                     emitMessage("Signed in to GitHub as @${user.login}")
                     refreshGitHubRepos()
                 }
@@ -280,6 +321,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitMessage("Enter a GitHub OAuth App Client ID first")
             return
         }
+        isCompletingDeviceFlow = false
         deviceFlowJob?.cancel()
         viewModelScope.launch {
             _githubState.update {
@@ -310,6 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resumeDeviceFlowPolling(record: PendingDeviceFlowRecord, pollImmediately: Boolean) {
+        if (isCompletingDeviceFlow) return
         activePendingDeviceFlow = record
         deviceFlowJob?.cancel()
         _githubState.update {
@@ -339,15 +382,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 firstPass = false
                 when (val result = repository.pollGitHubDeviceToken(record.clientId, record.deviceCode)) {
                     is DevicePollResult.Authorized -> {
-                        activePendingDeviceFlow = null
+                        isCompletingDeviceFlow = true
                         _githubState.update {
                             it.copy(
-                                activeDeviceCode = null,
+                                isLoading = true,
                                 isPollingDeviceFlow = false,
-                                deviceFlowStatusText = "Signing in...",
+                                deviceFlowStatusText = "Finishing GitHub sign-in...",
                             )
                         }
-                        signInWithGitHubToken(result.accessToken)
+                        val signInRes = repository.completeOAuthSignIn(result.token, record.clientId)
+                        activePendingDeviceFlow = null
+                        isCompletingDeviceFlow = false
+                        signInRes.onSuccess { user ->
+                            _githubState.update {
+                                it.copy(
+                                    isLoading = false,
+                                    activeDeviceCode = null,
+                                    isPollingDeviceFlow = false,
+                                    deviceFlowStatusText = "",
+                                    sessionExpired = false,
+                                    error = null,
+                                )
+                            }
+                            emitMessage("Signed in to GitHub as @${user.login}")
+                            refreshGitHubRepos()
+                        }.onFailure { err ->
+                            val transient = GitHubApiClient.isTransientNetworkError(err)
+                            val msg = if (transient) {
+                                "Authorization saved! Network paused while loading your profile — tap Refresh once online."
+                            } else {
+                                err.message ?: "GitHub sign-in failed"
+                            }
+                            _githubState.update {
+                                it.copy(
+                                    isLoading = false,
+                                    activeDeviceCode = null,
+                                    isPollingDeviceFlow = false,
+                                    deviceFlowStatusText = "",
+                                    error = msg,
+                                )
+                            }
+                            emitMessage(msg)
+                        }
                         return@launch
                     }
                     DevicePollResult.Pending -> {
@@ -356,9 +432,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is DevicePollResult.SlowDown -> {
-                        intervalMs = result.intervalSeconds.coerceAtLeast(6) * 1000L
+                        val nextSec = result.intervalSeconds.coerceAtLeast(6)
+                        intervalMs = nextSec * 1000L
+                        val updated = record.copy(intervalSeconds = nextSec)
+                        activePendingDeviceFlow = updated
+                        repository.updatePendingDeviceFlowInterval(nextSec)
                         _githubState.update {
-                            it.copy(deviceFlowStatusText = "Waiting for GitHub (checking every ${result.intervalSeconds}s)...")
+                            it.copy(deviceFlowStatusText = "Waiting for GitHub (checking every ${nextSec}s)...")
                         }
                     }
                     is DevicePollResult.TransientError -> {
@@ -397,6 +477,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Called automatically from MainActivity.onResume() and the manual "Check now" button. */
     fun pollDeviceFlowImmediately() {
+        if (isCompletingDeviceFlow) return
         val pending = activePendingDeviceFlow
         if (pending != null && System.currentTimeMillis() < pending.expiresAtMs) {
             resumeDeviceFlowPolling(pending, pollImmediately = true)
@@ -413,6 +494,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelGitHubDeviceFlow() {
+        isCompletingDeviceFlow = false
         deviceFlowJob?.cancel()
         activePendingDeviceFlow = null
         viewModelScope.launch { repository.clearPendingDeviceFlow() }
@@ -440,6 +522,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun signOutGitHub() {
         actionsPollJob?.cancel()
         activePendingDeviceFlow = null
+        isCompletingDeviceFlow = false
         deviceFlowJob?.cancel()
         viewModelScope.launch {
             repository.signOutGitHub()
@@ -450,21 +533,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reconnectGitHub(clientId: String = settings.value.githubOAuthClientId) {
+        val effectiveId = clientId.trim().ifBlank { com.example.data.local.AppPreferences.DEFAULT_GITHUB_OAUTH_CLIENT_ID }
+        startGitHubDeviceFlow(effectiveId)
+    }
+
     fun refreshGitHubRepos() {
         viewModelScope.launch {
             _githubState.update { it.copy(isLoading = true, error = null) }
             repository.refreshGitHubUserScopes()
             repository.fetchAllGitHubRepos()
                 .onSuccess { list ->
-                    _githubState.update { it.copy(isLoading = false, repos = list, error = null) }
+                    _githubState.update {
+                        it.copy(isLoading = false, repos = list, error = null, sessionExpired = false)
+                    }
                     val currentSelected = _actionsState.value.selectedRepo
                     if (currentSelected == null && list.isNotEmpty()) {
                         selectActionsRepo(list.first())
                     }
                 }
                 .onFailure { err ->
+                    val expired = GitHubApiClient.isUnauthorizedError(err) && !repository.hasRefreshToken()
                     _githubState.update {
-                        it.copy(isLoading = false, error = err.message ?: "Failed to load GitHub repositories")
+                        it.copy(
+                            isLoading = false,
+                            sessionExpired = expired || it.sessionExpired,
+                            error = if (expired) {
+                                "GitHub session expired. Tap Reconnect to sign in again."
+                            } else {
+                                err.message ?: "Failed to load GitHub repositories"
+                            },
+                        )
                     }
                 }
         }

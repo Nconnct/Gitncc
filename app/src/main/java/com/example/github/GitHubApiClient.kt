@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -85,8 +87,24 @@ data class GitHubDeviceCode(
     val intervalSeconds: Int,
 )
 
+data class GitHubOAuthToken(
+    val accessToken: String,
+    val refreshToken: String = "",
+    val expiresInSeconds: Long = 0L,
+    val refreshTokenExpiresInSeconds: Long = 0L,
+    val scope: String = "",
+)
+
+class GitHubAuthException(
+    val statusCode: Int,
+    override val message: String,
+    val errorCode: String = "",
+) : IllegalStateException(message)
+
 sealed class DevicePollResult {
-    data class Authorized(val accessToken: String) : DevicePollResult()
+    data class Authorized(val token: GitHubOAuthToken) : DevicePollResult() {
+        val accessToken: String get() = token.accessToken
+    }
     data object Pending : DevicePollResult()
     data class SlowDown(val intervalSeconds: Int) : DevicePollResult()
     data class TransientError(val message: String) : DevicePollResult()
@@ -113,7 +131,10 @@ class GitHubApiClient {
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("GitHub auth failed (HTTP ${resp.code}): ${extractMessage(body)}")
+                    throw GitHubAuthException(
+                        statusCode = resp.code,
+                        message = "GitHub auth failed (HTTP ${resp.code}): ${extractMessage(body)}",
+                    )
                 }
                 val scopesHeader = resp.header("X-OAuth-Scopes").orEmpty().trim()
                 val obj = json.parseToJsonElement(body).jsonObject
@@ -172,7 +193,10 @@ class GitHubApiClient {
                 val pageItems = client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        error("Failed to load repositories (HTTP ${resp.code}): ${extractMessage(body)}")
+                        throw GitHubAuthException(
+                            statusCode = resp.code,
+                            message = "Failed to load repositories (HTTP ${resp.code}): ${extractMessage(body)}",
+                        )
                     }
                     val arr = json.parseToJsonElement(body).jsonArray
                     arr.map { el ->
@@ -545,9 +569,9 @@ class GitHubApiClient {
                         return@withContext DevicePollResult.TransientError("Poll failed (HTTP ${resp.code})")
                     }
                     val obj = json.parseToJsonElement(body).jsonObject
-                    val token = obj["access_token"]?.jsonPrimitive?.contentOrNull
-                    if (!token.isNullOrBlank()) {
-                        return@withContext DevicePollResult.Authorized(token)
+                    val oauthToken = parseOAuthTokenResponse(obj)
+                    if (oauthToken != null) {
+                        return@withContext DevicePollResult.Authorized(oauthToken)
                     }
                     val err = obj["error"]?.jsonPrimitive?.contentOrNull
                     when (err) {
@@ -578,7 +602,7 @@ class GitHubApiClient {
         clientSecret: String,
         code: String,
         redirectUri: String = "gitnconnect://auth",
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<GitHubOAuthToken> = withContext(Dispatchers.IO) {
         runCatching {
             val form = FormBody.Builder()
                 .add("client_id", clientId.trim())
@@ -593,14 +617,62 @@ class GitHubApiClient {
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("OAuth code exchange failed (HTTP ${resp.code})")
+                if (!resp.isSuccessful) {
+                    throw GitHubAuthException(
+                        statusCode = resp.code,
+                        message = "OAuth code exchange failed (HTTP ${resp.code})",
+                    )
+                }
                 val obj = json.parseToJsonElement(body).jsonObject
-                val token = obj["access_token"]?.jsonPrimitive?.contentOrNull
-                if (!token.isNullOrBlank()) return@runCatching token
+                parseOAuthTokenResponse(obj)?.let { return@runCatching it }
+                val errCode = obj["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val err = obj["error_description"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["error"]?.jsonPrimitive?.contentOrNull
-                    ?: "OAuth exchange failed"
-                error(err)
+                    ?: errCode.ifBlank { "OAuth exchange failed" }
+                throw GitHubAuthException(statusCode = 401, message = err, errorCode = errCode)
+            }
+        }
+    }
+
+    suspend fun refreshAccessToken(
+        clientId: String,
+        clientSecret: String = "",
+        refreshToken: String,
+    ): Result<GitHubOAuthToken> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanRefresh = refreshToken.trim()
+            if (cleanRefresh.isBlank()) {
+                throw GitHubAuthException(statusCode = 401, message = "No refresh token available", errorCode = "missing_refresh_token")
+            }
+            val formBuilder = FormBody.Builder()
+                .add("client_id", clientId.trim())
+                .add("grant_type", "refresh_token")
+                .add("refresh_token", cleanRefresh)
+            if (clientSecret.isNotBlank()) {
+                formBuilder.add("client_secret", clientSecret.trim())
+            }
+            val req = Request.Builder()
+                .url("https://github.com/login/oauth/access_token")
+                .addHeader("Accept", "application/json")
+                .post(formBuilder.build())
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw GitHubAuthException(
+                        statusCode = resp.code,
+                        message = "GitHub session refresh failed (HTTP ${resp.code}): ${extractMessage(body)}",
+                    )
+                }
+                val obj = json.parseToJsonElement(body).jsonObject
+                parseOAuthTokenResponse(obj)?.let { return@runCatching it }
+                val errCode = obj["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val errDesc = obj["error_description"]?.jsonPrimitive?.contentOrNull
+                    ?: errCode.ifBlank { "GitHub session refresh failed" }
+                val status = when (errCode) {
+                    "bad_refresh_token", "invalid_grant", "incorrect_client_credentials", "access_denied" -> 401
+                    else -> 400
+                }
+                throw GitHubAuthException(statusCode = status, message = errDesc, errorCode = errCode)
             }
         }
     }
@@ -613,6 +685,52 @@ class GitHubApiClient {
 
     companion object {
         const val DEFAULT_OAUTH_SCOPES = "repo workflow delete_repo read:user user:email"
+        private val HTTP_401_REGEX = Regex("\\bHTTP\\s+401\\b", RegexOption.IGNORE_CASE)
+
+        fun parseOAuthTokenResponse(obj: JsonObject): GitHubOAuthToken? {
+            val accessToken = obj["access_token"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (accessToken.isBlank()) return null
+            val refreshToken = obj["refresh_token"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val expiresIn = obj["expires_in"]?.jsonPrimitive?.let {
+                it.longOrNull ?: it.contentOrNull?.toLongOrNull()
+            } ?: 0L
+            val refreshExpiresIn = obj["refresh_token_expires_in"]?.jsonPrimitive?.let {
+                it.longOrNull ?: it.contentOrNull?.toLongOrNull()
+            } ?: 0L
+            val scope = obj["scope"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            return GitHubOAuthToken(
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                expiresInSeconds = expiresIn.coerceAtLeast(0L),
+                refreshTokenExpiresInSeconds = refreshExpiresIn.coerceAtLeast(0L),
+                scope = scope,
+            )
+        }
+
+        fun isUnauthorizedError(error: Throwable?): Boolean {
+            if (error == null) return false
+            if (error is GitHubAuthException) return error.statusCode == 401
+            val msg = error.message.orEmpty()
+            return HTTP_401_REGEX.containsMatchIn(msg) ||
+                msg.contains("Bad credentials", ignoreCase = true) ||
+                msg.contains("GitHub sign-in expired", ignoreCase = true) ||
+                msg.contains("Not signed in to GitHub", ignoreCase = true)
+        }
+
+        fun isTransientNetworkError(error: Throwable?): Boolean {
+            if (error == null) return false
+            if (error is GitHubAuthException) {
+                return error.statusCode >= 500 || error.statusCode == 429
+            }
+            if (error is java.io.IOException) return true
+            val msg = error.message.orEmpty()
+            return Regex("\\bHTTP\\s+(?:429|5\\d\\d)\\b", RegexOption.IGNORE_CASE).containsMatchIn(msg) ||
+                msg.contains("timeout", ignoreCase = true) ||
+                msg.contains("Unable to resolve host", ignoreCase = true) ||
+                msg.contains("Failed to connect", ignoreCase = true) ||
+                msg.contains("Connection reset", ignoreCase = true) ||
+                msg.contains("Software caused connection abort", ignoreCase = true)
+        }
 
         fun isGitHubAppClientId(clientId: String): Boolean {
             val id = clientId.trim()

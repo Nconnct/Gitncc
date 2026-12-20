@@ -133,6 +133,7 @@ fun ActionsScreen(
     onDownloadArtifact: (GitHubArtifact) -> Unit,
     onOpenGitHubTab: () -> Unit,
     onReconnectGitHub: () -> Unit,
+    sessionExpired: Boolean = false,
     onSelectAiTarget: (WorkflowTarget) -> Unit = {},
     onGenerateAiWorkflow: () -> Unit = {},
     onUpdateGeneratedYaml: (String) -> Unit = {},
@@ -533,8 +534,41 @@ fun ActionsScreen(
                                 }
                             }
 
+                            // Session expired banner
+                            if (sessionExpired) {
+                                item(key = "actions_session_expired") {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = "GitHub Session Expired",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            Text(
+                                                text = "Reconnect your GitHub account to continue running workflows and downloading builds.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                            )
+                                            Button(
+                                                onClick = onReconnectGitHub,
+                                                modifier = Modifier.height(48.dp),
+                                            ) {
+                                                Text("Reconnect GitHub")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Error banner
-                            state.error?.let { err ->
+                            state.error?.takeIf { !sessionExpired }?.let { err ->
                                 item(key = "actions_error") {
                                     Surface(
                                         color = MaterialTheme.colorScheme.errorContainer,
