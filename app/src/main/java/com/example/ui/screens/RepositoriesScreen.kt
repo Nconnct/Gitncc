@@ -92,6 +92,8 @@ import com.example.R
 import com.example.data.local.RepositoryEntity
 import com.example.data.local.SyncLogEntity
 import com.example.ui.components.BranchPill
+import com.example.ui.components.FolderWipeWarningBanner
+import com.example.ui.components.FolderWipeWarningDialog
 import com.example.ui.components.SyncStatusBadge
 import com.example.ui.components.formatRelativeTimestamp
 
@@ -138,6 +140,7 @@ fun RepositoriesScreen(
     var showLogsSheet by remember { mutableStateOf(false) }
     var repoToDelete by remember { mutableStateOf<RepositoryEntity?>(null) }
     var folderTargetRepoId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingLinkFolder by remember { mutableStateOf<Triple<String, String, Uri>?>(null) }
 
     val cardFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -145,10 +148,23 @@ fun RepositoriesScreen(
             val targetId = folderTargetRepoId
             folderTargetRepoId = null
             if (uri != null && targetId != null) {
-                onLinkFolderToRepo(targetId, uri)
+                val repoLabel = repositories.firstOrNull { it.id == targetId }?.name ?: "this repository"
+                pendingLinkFolder = Triple(targetId, repoLabel, uri)
             }
         },
     )
+
+    pendingLinkFolder?.let { (targetId, repoLabel, uri) ->
+        FolderWipeWarningDialog(
+            folderName = resolveFolderName(uri),
+            repoLabel = repoLabel,
+            onConfirm = {
+                pendingLinkFolder = null
+                onLinkFolderToRepo(targetId, uri)
+            },
+            onDismiss = { pendingLinkFolder = null },
+        )
+    }
 
     val filtered = remember(repositories, searchQuery) {
         if (searchQuery.isBlank()) repositories
@@ -682,6 +698,7 @@ private fun AddRepositorySheet(
     var syncSubmodules by remember { mutableStateOf(false) }
     var linkedFolderUri by remember { mutableStateOf<Uri?>(null) }
     var linkedFolderName by remember { mutableStateOf("") }
+    var showWipeWarning by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -778,6 +795,10 @@ private fun AddRepositorySheet(
                 )
             }
 
+            if (isCloneMode && linkedFolderUri != null) {
+                FolderWipeWarningBanner(folderName = linkedFolderName)
+            }
+
             if (!isCloneMode) {
                 OutlinedTextField(
                     value = defaultBranch,
@@ -870,17 +891,21 @@ private fun AddRepositorySheet(
             Button(
                 onClick = {
                     if (isCloneMode) {
-                        onClone(
-                            name,
-                            remoteUrl,
-                            username,
-                            token,
-                            autoSync,
-                            intervalMinutes,
-                            wifiOnly,
-                            syncSubmodules,
-                            linkedFolderUri,
-                        )
+                        if (linkedFolderUri != null) {
+                            showWipeWarning = true
+                        } else {
+                            onClone(
+                                name,
+                                remoteUrl,
+                                username,
+                                token,
+                                autoSync,
+                                intervalMinutes,
+                                wifiOnly,
+                                syncSubmodules,
+                                null,
+                            )
+                        }
                     } else {
                         onInitLocal(
                             name,
@@ -904,6 +929,28 @@ private fun AddRepositorySheet(
                 Text(if (isCloneMode) "Clone Repository" else "Initialize Local Repository")
             }
         }
+    }
+
+    if (showWipeWarning && linkedFolderUri != null) {
+        FolderWipeWarningDialog(
+            folderName = linkedFolderName,
+            repoLabel = name.ifBlank { remoteUrl.substringAfterLast('/').removeSuffix(".git").ifBlank { "this repository" } },
+            onConfirm = {
+                showWipeWarning = false
+                onClone(
+                    name,
+                    remoteUrl,
+                    username,
+                    token,
+                    autoSync,
+                    intervalMinutes,
+                    wifiOnly,
+                    syncSubmodules,
+                    linkedFolderUri,
+                )
+            },
+            onDismiss = { showWipeWarning = false },
+        )
     }
 }
 

@@ -102,6 +102,8 @@ import com.example.github.GitHubApiClient
 import com.example.github.GitHubRepo
 import com.example.ui.GitHubUiState
 import com.example.ui.RepoExtrasUiState
+import com.example.ui.components.FolderWipeWarningBanner
+import com.example.ui.components.FolderWipeWarningDialog
 import com.example.ui.theme.MonoTextStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1090,6 +1092,7 @@ private fun CloneAndLinkFolderSheet(
     var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
     var selectedFolderName by remember { mutableStateOf("") }
     var autoSync by remember { mutableStateOf(true) }
+    var showWipeWarning by remember { mutableStateOf(false) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -1124,7 +1127,7 @@ private fun CloneAndLinkFolderSheet(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Local Storage Folder (Recommended)", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Pick a folder on your phone storage. Any edits you make there will mirror into this repository and push on sync.",
+                        "Pick a folder on your phone storage. Its existing files will be deleted on first setup, then replaced with a clean clone of this repository for fast, accurate sync.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1139,6 +1142,9 @@ private fun CloneAndLinkFolderSheet(
                             else "Select Local Storage Folder",
                         )
                     }
+                    if (selectedFolderUri != null) {
+                        FolderWipeWarningBanner(folderName = selectedFolderName)
+                    }
                 }
             }
 
@@ -1152,7 +1158,13 @@ private fun CloneAndLinkFolderSheet(
             }
 
             Button(
-                onClick = { onConfirm(selectedFolderUri, autoSync) },
+                onClick = {
+                    if (selectedFolderUri != null) {
+                        showWipeWarning = true
+                    } else {
+                        onConfirm(null, autoSync)
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
@@ -1160,6 +1172,18 @@ private fun CloneAndLinkFolderSheet(
                 Text(if (selectedFolderUri != null) "Clone & Link Folder" else "Clone to App Workspace")
             }
         }
+    }
+
+    if (showWipeWarning && selectedFolderUri != null) {
+        FolderWipeWarningDialog(
+            folderName = selectedFolderName,
+            repoLabel = repoName,
+            onConfirm = {
+                showWipeWarning = false
+                onConfirm(selectedFolderUri, autoSync)
+            },
+            onDismiss = { showWipeWarning = false },
+        )
     }
 }
 
@@ -1175,6 +1199,7 @@ private fun CreateGitHubRepoDialog(
     var autoSync by remember { mutableStateOf(true) }
     var folderUri by remember { mutableStateOf<Uri?>(null) }
     var folderName by remember { mutableStateOf("") }
+    var showWipeWarning by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -1219,6 +1244,9 @@ private fun CreateGitHubRepoDialog(
                     Spacer(Modifier.width(6.dp))
                     Text(if (folderName.isNotBlank()) "Folder: $folderName" else "Select Local Folder (optional)")
                 }
+                if (folderUri != null) {
+                    FolderWipeWarningBanner(folderName = folderName)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1231,7 +1259,13 @@ private fun CreateGitHubRepoDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onCreate(name, description, isPrivate, folderUri, autoSync) },
+                onClick = {
+                    if (folderUri != null) {
+                        showWipeWarning = true
+                    } else {
+                        onCreate(name, description, isPrivate, null, autoSync)
+                    }
+                },
                 enabled = name.isNotBlank(),
             ) { Text("Create & Clone") }
         },
@@ -1239,4 +1273,16 @@ private fun CreateGitHubRepoDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+
+    if (showWipeWarning && folderUri != null) {
+        FolderWipeWarningDialog(
+            folderName = folderName,
+            repoLabel = name.ifBlank { "this new repository" },
+            onConfirm = {
+                showWipeWarning = false
+                onCreate(name, description, isPrivate, folderUri, autoSync)
+            },
+            onDismiss = { showWipeWarning = false },
+        )
+    }
 }

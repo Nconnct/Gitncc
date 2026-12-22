@@ -314,6 +314,7 @@ fun RepoWorkspaceScreen(
                                 onPush = onPush,
                                 onInspectDiff = onInspectDiff,
                                 onClearDiff = onClearDiff,
+                                resolveFolderName = resolveFolderName,
                             )
                             1 -> WorkspaceFilesTab(
                                 state = state,
@@ -341,6 +342,7 @@ fun RepoWorkspaceScreen(
                                 onCreateBranch = onCreateBranch,
                                 onCheckoutBranch = onCheckoutBranch,
                                 onUpdateRepoConfig = onUpdateRepoConfig,
+                                resolveFolderName = resolveFolderName,
                             )
                         }
                     }

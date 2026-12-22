@@ -603,7 +603,11 @@ class GitNconnectRepository(private val context: Context) {
         }
     }
 
-    suspend fun linkLocalFolder(repoId: String, treeUri: Uri): RepositoryEntity {
+    suspend fun linkLocalFolder(
+        repoId: String,
+        treeUri: Uri,
+        onProgress: (String) -> Unit = {},
+    ): RepositoryEntity {
         takeFolderPermission(treeUri)
         val repo = repoDao.getById(repoId) ?: error("Repository not found")
         val folderName = runCatching { folderBridge.resolveFolderDisplayName(treeUri) }
@@ -623,20 +627,20 @@ class GitNconnectRepository(private val context: Context) {
         )
 
         var mirrorWarning: String? = null
-        val toRepo = runCatching { folderBridge.syncFolderToRepo(treeUri, dir) }
-            .onFailure { mirrorWarning = it.message ?: "Partial folder import error" }
-            .getOrDefault(com.example.sync.FolderSyncSummary())
-        val toFolder = runCatching { folderBridge.syncRepoToFolder(treeUri, dir) }
-            .onFailure { err ->
-                if (mirrorWarning == null) mirrorWarning = err.message ?: "Partial folder export error"
-            }
-            .getOrDefault(com.example.sync.FolderSyncSummary())
+        val summary = runCatching {
+            folderBridge.clearAndCloneRepoToFolder(treeUri, dir, onProgress)
+        }.onFailure { err ->
+            mirrorWarning = err.message ?: "Partial folder clone error"
+        }.getOrDefault(com.example.sync.FolderCleanCloneSummary())
 
         val latest = repoDao.getById(repoId) ?: repo
-        val linkMessage = if (mirrorWarning == null) {
-            "Linked folder '$folderName' (${toRepo.copiedToRepo} from folder, ${toFolder.copiedToFolder} to folder)"
-        } else {
-            "Linked folder '$folderName' (initial sync warning: $mirrorWarning)"
+        val linkMessage = when {
+            mirrorWarning != null ->
+                "Linked '$folderName' (setup warning: $mirrorWarning)"
+            summary.deleteErrors > 0 || summary.writeErrors > 0 ->
+                "Linked '$folderName' (cleared ${summary.deletedItems}, cloned ${summary.filesWritten}; ${summary.deleteErrors + summary.writeErrors} item(s) skipped)"
+            else ->
+                "Linked '$folderName' (cleared ${summary.deletedItems} old item(s), cloned ${summary.filesWritten} file(s))"
         }
         val updated = latest.copy(
             linkedFolderUri = treeUri.toString(),
@@ -653,7 +657,7 @@ class GitNconnectRepository(private val context: Context) {
                 operation = "LINK_FOLDER",
                 status = if (mirrorWarning == null) SyncStatus.SUCCESS.name else SyncStatus.ERROR.name,
                 message = linkMessage,
-                filesChanged = toRepo.totalChanges + toFolder.totalChanges,
+                filesChanged = summary.deletedItems + summary.filesWritten,
             ),
         )
         return updated
@@ -801,22 +805,11 @@ class GitNconnectRepository(private val context: Context) {
         var folderUriStr = ""
         var folderName = ""
         if (linkedFolderUri != null) {
-            onProgress("Mirroring repository into local folder...")
+            onProgress("Clearing selected folder & cloning files...")
             takeFolderPermission(linkedFolderUri)
             folderUriStr = linkedFolderUri.toString()
             folderName = folderBridge.resolveFolderDisplayName(linkedFolderUri)
-            folderBridge.syncFolderToRepo(linkedFolderUri, dir)
-            val afterFolderStatus = gitEngine.getStatus(dir)
-            if (!afterFolderStatus.isClean && autoCommitOnSync) {
-                gitEngine.stageAll(dir)
-                gitEngine.commit(
-                    dir,
-                    "sync: merge initial files from $folderName",
-                    userSettings.authorName,
-                    userSettings.authorEmail,
-                )
-            }
-            folderBridge.syncRepoToFolder(linkedFolderUri, dir)
+            folderBridge.clearAndCloneRepoToFolder(linkedFolderUri, dir, onProgress)
         }
 
         val entity = RepositoryEntity(

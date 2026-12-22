@@ -84,6 +84,7 @@ import com.example.editor.LanguageRegistry
 import com.example.git.FileChangeKind
 import com.example.git.GitFileChange
 import com.example.ui.RepoWorkspaceUiState
+import com.example.ui.components.FolderWipeWarningDialog
 import com.example.ui.components.UnifiedDiffViewer
 import com.example.ui.components.VsCodeEditorWorkbench
 import com.example.ui.components.formatRelativeTimestamp
@@ -105,14 +106,28 @@ fun WorkspaceChangesTab(
     onPush: () -> Unit = {},
     onInspectDiff: (String?) -> Unit,
     onClearDiff: () -> Unit,
+    resolveFolderName: (Uri) -> String = { it.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/').orEmpty() },
 ) {
     val status = state.status
     var maxVisibleStaged by remember { mutableIntStateOf(150) }
     var maxVisibleUnstaged by remember { mutableIntStateOf(150) }
+    var pendingLinkFolderUri by remember { mutableStateOf<Uri?>(null) }
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
-        onResult = { uri -> uri?.let(onLinkFolder) },
+        onResult = { uri -> if (uri != null) pendingLinkFolderUri = uri },
     )
+
+    pendingLinkFolderUri?.let { uri ->
+        FolderWipeWarningDialog(
+            folderName = resolveFolderName(uri),
+            repoLabel = repo.name,
+            onConfirm = {
+                pendingLinkFolderUri = null
+                onLinkFolder(uri)
+            },
+            onDismiss = { pendingLinkFolderUri = null },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1009,6 +1024,7 @@ fun WorkspaceHistoryAndConfigTab(
         username: String,
         newToken: String?,
     ) -> Unit,
+    resolveFolderName: (Uri) -> String = { it.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/').orEmpty() },
 ) {
     var newBranchName by remember { mutableStateOf("") }
     var autoSync by remember(repo.id, repo.autoSyncEnabled) { mutableStateOf(repo.autoSyncEnabled) }
@@ -1019,10 +1035,23 @@ fun WorkspaceHistoryAndConfigTab(
     var username by remember(repo.id, repo.username) { mutableStateOf(repo.username) }
     var newToken by remember { mutableStateOf("") }
 
+    var pendingLinkFolderUri by remember { mutableStateOf<Uri?>(null) }
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
-        onResult = { uri -> uri?.let(onLinkFolder) },
+        onResult = { uri -> if (uri != null) pendingLinkFolderUri = uri },
     )
+
+    pendingLinkFolderUri?.let { uri ->
+        FolderWipeWarningDialog(
+            folderName = resolveFolderName(uri).ifBlank { "Selected Folder" },
+            repoLabel = repo.name,
+            onConfirm = {
+                pendingLinkFolderUri = null
+                onLinkFolder(uri)
+            },
+            onDismiss = { pendingLinkFolderUri = null },
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -1042,9 +1071,9 @@ fun WorkspaceHistoryAndConfigTab(
                 Text("Local Storage Folder Sync", style = MaterialTheme.typography.titleMedium)
                 Text(
                     text = if (hasLinkedFolder) {
-                        "Connected to phone folder '$folderLabel'. Any edits in that folder are mirrored, auto-committed, and pushed on sync."
+                        "Connected to phone folder '$folderLabel'. Any edits in that folder are mirrored, auto-committed, and pushed on sync. Changing the folder deletes its existing files first and clones this repo cleanly into it."
                     } else {
-                        "No external phone folder linked yet."
+                        "No external phone folder linked yet. Selecting a folder deletes its existing files first and clones this repo cleanly into it."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

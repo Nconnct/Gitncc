@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.UserSettings
 import com.example.github.GitHubRepo
 import com.example.ui.GitHubUiState
+import com.example.ui.components.FolderWipeWarningBanner
+import com.example.ui.components.FolderWipeWarningDialog
 
 /**
  * Startup onboarding sheet shown on first launch so the user can connect GitHub,
@@ -80,6 +82,7 @@ fun StartupConnectSheet(
     var selectedGitHubRepo by remember { mutableStateOf<GitHubRepo?>(null) }
     var localRepoName by remember { mutableStateOf("") }
     var autoSync by remember { mutableStateOf(true) }
+    var pendingWipeClone by remember { mutableStateOf<Pair<GitHubRepo, Uri>?>(null) }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -145,6 +148,9 @@ fun StartupConnectSheet(
                             if (selectedFolderName.isNotBlank()) "Selected: $selectedFolderName"
                             else "Choose Phone Folder",
                         )
+                    }
+                    if (selectedFolderUri != null && settings.githubLogin.isNotBlank()) {
+                        FolderWipeWarningBanner(folderName = selectedFolderName)
                     }
                 }
             }
@@ -263,7 +269,7 @@ fun StartupConnectSheet(
                     onClick = {
                         val uri = selectedFolderUri ?: return@Button
                         val repo = selectedGitHubRepo ?: return@Button
-                        onSelectFolderAndConnectGitHubRepo(repo, uri, autoSync)
+                        pendingWipeClone = repo to uri
                     },
                     enabled = selectedFolderUri != null && selectedGitHubRepo != null,
                     modifier = Modifier
@@ -276,5 +282,17 @@ fun StartupConnectSheet(
                 }
             }
         }
+    }
+
+    pendingWipeClone?.let { (repo, uri) ->
+        FolderWipeWarningDialog(
+            folderName = selectedFolderName,
+            repoLabel = repo.fullName,
+            onConfirm = {
+                pendingWipeClone = null
+                onSelectFolderAndConnectGitHubRepo(repo, uri, autoSync)
+            },
+            onDismiss = { pendingWipeClone = null },
+        )
     }
 }

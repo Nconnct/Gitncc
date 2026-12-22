@@ -1034,8 +1034,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun linkLocalFolder(repoId: String, treeUri: Uri) {
         viewModelScope.launch {
-            _workspace.update { it.copy(isBusy = true, busyMessage = "Linking local folder...") }
-            runCatching { repository.linkLocalFolder(repoId, treeUri) }
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Clearing folder & cloning files...") }
+            runCatching {
+                repository.linkLocalFolder(repoId, treeUri) { progress ->
+                    if (_workspace.value.repo?.id == repoId) {
+                        _workspace.update { it.copy(busyMessage = progress) }
+                    }
+                }
+            }
                 .onSuccess { updated ->
                     if (_workspace.value.repo?.id == repoId) {
                         _workspace.update { it.copy(repo = updated) }
