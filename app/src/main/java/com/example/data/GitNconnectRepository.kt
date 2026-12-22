@@ -49,6 +49,7 @@ import com.example.github.GitHubWorkflow
 import com.example.github.GitHubWorkflowJob
 import com.example.github.GitHubWorkflowRun
 import com.example.github.SavedApkResult
+import com.example.sync.ImportProgress
 import com.example.sync.ImportResult
 import com.example.sync.LocalFolderBridge
 import com.example.sync.SyncScheduler
@@ -1231,7 +1232,8 @@ class GitNconnectRepository(private val context: Context) {
         targetSubPath: String,
         uris: List<Uri>,
         autoStage: Boolean,
-        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> },
+        onProgress: (ImportProgress) -> Unit = {},
+        onStagingProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): ImportResult {
         val dir = File(repo.localPath)
         val result = folderBridge.importFilesToRepo(
@@ -1240,9 +1242,9 @@ class GitNconnectRepository(private val context: Context) {
             targetSubPath = targetSubPath,
             onProgress = onProgress,
         )
-        if (autoStage && result.filesCopied > 0) {
-            onProgress(result.filesCopied, uris.size, "Staging imported files...")
-            runCatching { gitEngine.stageAll(dir) }
+        if (autoStage && result.copiedPaths.isNotEmpty()) {
+            onStagingProgress(0, result.copiedPaths.size)
+            gitEngine.stagePaths(dir, result.copiedPaths, onStagingProgress)
         }
         return result
     }
@@ -1254,7 +1256,8 @@ class GitNconnectRepository(private val context: Context) {
         includeRootFolderName: Boolean,
         skipHeavyBuildDirs: Boolean,
         autoStage: Boolean,
-        onProgress: (done: Int, total: Int, currentPath: String) -> Unit = { _, _, _ -> },
+        onProgress: (ImportProgress) -> Unit = {},
+        onStagingProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): ImportResult {
         val dir = File(repo.localPath)
         val result = folderBridge.importFolderToRepo(
@@ -1265,9 +1268,9 @@ class GitNconnectRepository(private val context: Context) {
             skipHeavyBuildDirs = skipHeavyBuildDirs,
             onProgress = onProgress,
         )
-        if (autoStage && result.filesCopied > 0) {
-            onProgress(result.filesCopied, result.filesCopied, "Staging imported files...")
-            runCatching { gitEngine.stageAll(dir) }
+        if (autoStage && result.copiedPaths.isNotEmpty()) {
+            onStagingProgress(0, result.copiedPaths.size)
+            gitEngine.stagePaths(dir, result.copiedPaths, onStagingProgress)
         }
         return result
     }

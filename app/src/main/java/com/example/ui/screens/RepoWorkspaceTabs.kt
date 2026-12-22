@@ -107,6 +107,8 @@ fun WorkspaceChangesTab(
     onClearDiff: () -> Unit,
 ) {
     val status = state.status
+    var maxVisibleStaged by remember { mutableIntStateOf(150) }
+    var maxVisibleUnstaged by remember { mutableIntStateOf(150) }
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
         onResult = { uri -> uri?.let(onLinkFolder) },
@@ -393,27 +395,50 @@ fun WorkspaceChangesTab(
             }
         } else {
             if (status.staged.isNotEmpty()) {
+                val stagedCount = status.staged.size
+                val visibleStaged = if (stagedCount > maxVisibleStaged) status.staged.take(maxVisibleStaged) else status.staged
+                val animateStaged = stagedCount <= 250
                 item {
                     Text(
-                        text = "Staged (${status.staged.size})",
+                        text = "Staged ($stagedCount)",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
-                items(status.staged, key = { "staged_${it.path}" }) { item ->
+                items(visibleStaged, key = { "staged_${it.path}" }) { item ->
                     ChangeRow(
                         change = item,
                         onToggleStage = { onUnstageFile(item.path) },
                         onInspect = { onInspectDiff(item.path) },
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = tween(180),
-                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        ),
+                        modifier = if (animateStaged) {
+                            Modifier.animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
+                }
+                if (stagedCount > maxVisibleStaged) {
+                    item(key = "show_more_staged") {
+                        val remaining = stagedCount - maxVisibleStaged
+                        OutlinedButton(
+                            onClick = { maxVisibleStaged += 250 },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("show_more_staged_button"),
+                        ) {
+                            Text("Show ${minOf(250, remaining)} more ($remaining remaining)")
+                        }
+                    }
                 }
             }
 
             if (status.unstaged.isNotEmpty()) {
+                val unstagedCount = status.unstaged.size
+                val visibleUnstaged = if (unstagedCount > maxVisibleUnstaged) status.unstaged.take(maxVisibleUnstaged) else status.unstaged
+                val animateUnstaged = unstagedCount <= 250
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -421,7 +446,7 @@ fun WorkspaceChangesTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Unstaged (${status.unstaged.size})",
+                            text = "Unstaged ($unstagedCount)",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.tertiary,
                         )
@@ -433,16 +458,33 @@ fun WorkspaceChangesTab(
                         }
                     }
                 }
-                items(status.unstaged, key = { "unstaged_${it.path}" }) { item ->
+                items(visibleUnstaged, key = { "unstaged_${it.path}" }) { item ->
                     ChangeRow(
                         change = item,
                         onToggleStage = { onStageFile(item.path) },
                         onInspect = { onInspectDiff(item.path) },
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = tween(180),
-                            placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        ),
+                        modifier = if (animateUnstaged) {
+                            Modifier.animateItem(
+                                fadeInSpec = tween(180),
+                                placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
+                }
+                if (unstagedCount > maxVisibleUnstaged) {
+                    item(key = "show_more_unstaged") {
+                        val remaining = unstagedCount - maxVisibleUnstaged
+                        OutlinedButton(
+                            onClick = { maxVisibleUnstaged += 250 },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("show_more_unstaged_button"),
+                        ) {
+                            Text("Show ${minOf(250, remaining)} more ($remaining remaining)")
+                        }
+                    }
                 }
             }
         }
@@ -914,6 +956,12 @@ fun WorkspaceFilesTab(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
+                    Text(
+                        "Tip: enable skipping cache folders for much faster imports and pushes on large projects.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
                 }
             },
             confirmButton = {

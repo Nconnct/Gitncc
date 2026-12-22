@@ -592,6 +592,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     resolveFolderName = viewModel::resolveFolderName,
                     onImportFiles = viewModel::importFilesIntoRepo,
                     onImportFolder = viewModel::importFolderIntoRepo,
+                    onCancelImport = viewModel::cancelActiveImport,
                     onInspectCommitDiff = viewModel::inspectCommitDiff,
                     onCreateBranch = viewModel::createBranch,
                     onCheckoutBranch = viewModel::checkoutBranch,

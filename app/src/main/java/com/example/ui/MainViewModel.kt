@@ -70,6 +70,7 @@ data class RepoWorkspaceUiState(
     val isBusy: Boolean = false,
     val busyMessage: String = "",
     val importProgress: Float? = null,
+    val canCancelImport: Boolean = false,
     val draftCommitMessage: String = "",
     val selectedCommitSha: String? = null,
     val selectedCommitDiff: String = "",
@@ -183,6 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var aiStreamJob: Job? = null
     private var deviceFlowJob: Job? = null
     private var actionsPollJob: Job? = null
+    private var activeImportJob: Job? = null
     private var activePendingDeviceFlow: PendingDeviceFlowRecord? = null
     private var pendingOAuthState: String? = null
     private var isCompletingDeviceFlow: Boolean = false
@@ -1189,6 +1191,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isBusy = false,
                 busyMessage = "",
                 importProgress = null,
+                canCancelImport = false,
             )
         }
     }
@@ -1553,46 +1556,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelActiveImport() {
+        val job = activeImportJob ?: return
+        job.cancel()
+        activeImportJob = null
+        _workspace.update {
+            it.copy(
+                isBusy = false,
+                importProgress = null,
+                canCancelImport = false,
+                busyMessage = "",
+            )
+        }
+        emitMessage("Import cancelled")
+        val repo = _workspace.value.repo
+        if (repo != null) {
+            viewModelScope.launch {
+                refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
+            }
+        }
+    }
+
     fun importFilesIntoRepo(uris: List<Uri>, autoStage: Boolean = true) {
         val repo = _workspace.value.repo ?: return
         if (uris.isEmpty()) return
         val targetSubPath = _workspace.value.currentSubPath
-        viewModelScope.launch {
+        activeImportJob?.cancel()
+        activeImportJob = viewModelScope.launch {
             _workspace.update {
                 it.copy(
                     isBusy = true,
                     importProgress = 0f,
+                    canCancelImport = true,
                     busyMessage = "Importing ${uris.size} file${if (uris.size == 1) "" else "s"}...",
                 )
             }
-            runCatching {
-                repository.importFilesToRepo(
+            try {
+                val result = repository.importFilesToRepo(
                     repo = repo,
                     targetSubPath = targetSubPath,
                     uris = uris,
                     autoStage = autoStage,
-                    onProgress = { done, total, current ->
-                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
-                        val label = if (current == "Staging imported files...") {
-                            "Staging $done files..."
-                        } else {
-                            "Imported $done/$total • ${current.substringAfterLast('/')}"
-                        }
+                    onProgress = { p ->
+                        val frac = if (p.totalDiscovered > 0) {
+                            (p.copied.toFloat() / p.totalDiscovered).coerceIn(0f, 1f)
+                        } else null
+                        val sizeStr = com.example.sync.LocalFolderBridge.formatByteSize(p.bytesCopied)
+                        val label = "Importing ${p.copied}/${p.totalDiscovered} ($sizeStr) • ${p.currentName}"
                         _workspace.update {
-                            it.copy(isBusy = true, importProgress = frac, busyMessage = label)
+                            it.copy(isBusy = true, importProgress = frac, canCancelImport = true, busyMessage = label)
+                        }
+                    },
+                    onStagingProgress = { done, total ->
+                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+                        _workspace.update {
+                            it.copy(
+                                isBusy = true,
+                                importProgress = frac,
+                                canCancelImport = true,
+                                busyMessage = "Staging $done/$total files...",
+                            )
                         }
                     },
                 )
-            }.onSuccess { result ->
                 val sizeLabel = com.example.sync.LocalFolderBridge.formatByteSize(result.bytesCopied)
                 val destLabel = if (targetSubPath.isBlank()) "/" else "/$targetSubPath"
                 val errSuffix = if (result.errors > 0) " (${result.errors} skipped)" else ""
                 val stageSuffix = if (autoStage && result.filesCopied > 0) " • Staged" else ""
                 emitMessage("Added ${result.filesCopied} file${if (result.filesCopied == 1) "" else "s"} ($sizeLabel) to $destLabel$stageSuffix$errSuffix")
                 refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
-            }.onFailure { err ->
-                _workspace.update { it.copy(isBusy = false, importProgress = null, busyMessage = "") }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                _workspace.update {
+                    it.copy(isBusy = false, importProgress = null, canCancelImport = false, busyMessage = "")
+                }
                 emitMessage(err.message ?: "Failed to import files")
+            } finally {
+                activeImportJob = null
             }
         }
     }
@@ -1606,35 +1647,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val repo = _workspace.value.repo ?: return
         val targetSubPath = _workspace.value.currentSubPath
         val folderName = resolveFolderName(treeUri)
-        viewModelScope.launch {
+        activeImportJob?.cancel()
+        activeImportJob = viewModelScope.launch {
             _workspace.update {
                 it.copy(
                     isBusy = true,
                     importProgress = null,
-                    busyMessage = "Scanning '$folderName'...",
+                    canCancelImport = true,
+                    busyMessage = "Scanning & copying '$folderName'...",
                 )
             }
-            runCatching {
-                repository.importFolderToRepo(
+            try {
+                val result = repository.importFolderToRepo(
                     repo = repo,
                     targetSubPath = targetSubPath,
                     treeUri = treeUri,
                     includeRootFolderName = includeRootFolderName,
                     skipHeavyBuildDirs = skipHeavyBuildDirs,
                     autoStage = autoStage,
-                    onProgress = { done, total, current ->
-                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+                    onProgress = { p ->
+                        val frac = if (!p.isScanning && p.totalDiscovered > 0) {
+                            (p.copied.toFloat() / p.totalDiscovered).coerceIn(0f, 1f)
+                        } else null
+                        val sizeStr = com.example.sync.LocalFolderBridge.formatByteSize(p.bytesCopied)
                         val label = when {
-                            total == 0 -> "Scanning '$folderName'..."
-                            current == "Staging imported files..." -> "Staging $done files..."
-                            else -> "Copying $done/$total • ${current.substringAfterLast('/')}"
+                            p.isScanning && p.totalDiscovered == 0 -> "Scanning '$folderName'..."
+                            p.isScanning -> "Copied ${p.copied}/${p.totalDiscovered} ($sizeStr) • scanning..."
+                            else -> "Copying ${p.copied}/${p.totalDiscovered} ($sizeStr) • ${p.currentName}"
                         }
                         _workspace.update {
-                            it.copy(isBusy = true, importProgress = frac, busyMessage = label)
+                            it.copy(isBusy = true, importProgress = frac, canCancelImport = true, busyMessage = label)
+                        }
+                    },
+                    onStagingProgress = { done, total ->
+                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+                        _workspace.update {
+                            it.copy(
+                                isBusy = true,
+                                importProgress = frac,
+                                canCancelImport = true,
+                                busyMessage = "Staging $done/$total files...",
+                            )
                         }
                     },
                 )
-            }.onSuccess { result ->
                 val sizeLabel = com.example.sync.LocalFolderBridge.formatByteSize(result.bytesCopied)
                 val destLabel = buildString {
                     append('/')
@@ -1648,9 +1704,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val stageSuffix = if (autoStage && result.filesCopied > 0) " • Staged" else ""
                 emitMessage("Added ${result.filesCopied} files ($sizeLabel) to $destLabel$stageSuffix$errSuffix")
                 refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
-            }.onFailure { err ->
-                _workspace.update { it.copy(isBusy = false, importProgress = null, busyMessage = "") }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                _workspace.update {
+                    it.copy(isBusy = false, importProgress = null, canCancelImport = false, busyMessage = "")
+                }
                 emitMessage(err.message ?: "Failed to import folder")
+            } finally {
+                activeImportJob = null
             }
         }
     }

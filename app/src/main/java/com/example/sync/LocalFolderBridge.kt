@@ -5,11 +5,11 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -21,6 +21,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -52,6 +55,15 @@ data class ImportResult(
     val bytesCopied: Long = 0L,
     val skippedFiles: Int = 0,
     val errors: Int = 0,
+    val copiedPaths: List<String> = emptyList(),
+)
+
+data class ImportProgress(
+    val copied: Int = 0,
+    val totalDiscovered: Int = 0,
+    val bytesCopied: Long = 0L,
+    val isScanning: Boolean = false,
+    val currentName: String = "",
 )
 
 private data class SafDocEntry(
@@ -122,53 +134,75 @@ class LocalFolderBridge(private val context: Context) {
 
     /**
      * Fast GitHub Desktop-style import of one or more picked files into `repoDir/targetSubPath`.
-     * Streams bytes directly using 64 KB buffers with no full-file memory allocation.
+     * Uses a fixed worker pool with reused 32 KB buffers (near-zero GC pressure even for 10,000+ small files).
      */
     suspend fun importFilesToRepo(
         uris: List<Uri>,
         repoDir: File,
         targetSubPath: String,
-        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> },
+        onProgress: (ImportProgress) -> Unit = {},
     ): ImportResult = withContext(Dispatchers.IO) {
         if (uris.isEmpty()) return@withContext ImportResult()
         val total = uris.size
+        val rootCanonical = repoDir.canonicalFile
+        val basePrefix = targetSubPath.trim().trim('/')
         val copied = AtomicInteger(0)
         val bytes = AtomicLong(0L)
         val errors = AtomicInteger(0)
         val doneCount = AtomicInteger(0)
         val lastReportMs = AtomicLong(0L)
-        val basePrefix = targetSubPath.trim().trim('/')
-        val semaphore = Semaphore(PARALLEL_COPY_WORKERS)
+        val nextIndex = AtomicInteger(0)
+        val createdDirs = ConcurrentHashMap.newKeySet<String>()
+        val copiedPaths = ConcurrentLinkedQueue<String>()
+        val workerCount = PARALLEL_COPY_WORKERS.coerceAtMost(total)
+
+        onProgress(ImportProgress(copied = 0, totalDiscovered = total, bytesCopied = 0L, isScanning = false))
 
         coroutineScope {
-            uris.map { uri ->
-                async {
-                    semaphore.withPermit {
+            repeat(workerCount) {
+                launch(Dispatchers.IO) {
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val idx = nextIndex.getAndIncrement()
+                        if (idx >= total) break
+                        val uri = uris[idx]
                         val rawName = sanitizeSegment(resolveDocumentDisplayName(uri))
                         if (rawName.isBlank() || rawName == ".git") {
                             errors.incrementAndGet()
-                            return@withPermit
+                        } else {
+                            val relPath = if (basePrefix.isEmpty()) rawName else "$basePrefix/$rawName"
+                            val ok = runCatching {
+                                val dest = resolveUnderRoot(rootCanonical, relPath)
+                                ensureParentDirCached(dest, createdDirs)
+                                val written = copyUriToFileFast(uri, dest, buffer)
+                                bytes.addAndGet(written)
+                                copied.incrementAndGet()
+                                copiedPaths.add(relPath)
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) errors.incrementAndGet()
                         }
-                        val relPath = if (basePrefix.isEmpty()) rawName else "$basePrefix/$rawName"
-                        val ok = runCatching {
-                            val dest = safeResolve(repoDir, relPath)
-                            dest.parentFile?.mkdirs()
-                            val written = copyUriToFile(uri, dest)
-                            bytes.addAndGet(written)
-                            copied.incrementAndGet()
-                            true
-                        }.getOrDefault(false)
-                        if (!ok) errors.incrementAndGet()
 
                         val done = doneCount.incrementAndGet()
                         val now = System.currentTimeMillis()
-                        if (done == total || done - 1 == 0 || now - lastReportMs.get() >= PROGRESS_THROTTLE_MS) {
-                            lastReportMs.set(now)
-                            onProgress(done, total, relPath)
+                        val prev = lastReportMs.get()
+                        if (done == total || done == 1 || now - prev >= PROGRESS_THROTTLE_MS) {
+                            if (lastReportMs.compareAndSet(prev, now) || done == total) {
+                                onProgress(
+                                    ImportProgress(
+                                        copied = copied.get(),
+                                        totalDiscovered = total,
+                                        bytesCopied = bytes.get(),
+                                        isScanning = false,
+                                        currentName = rawName,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
-            }.awaitAll()
+            }
         }
 
         ImportResult(
@@ -176,12 +210,14 @@ class LocalFolderBridge(private val context: Context) {
             foldersCreated = 0,
             bytesCopied = bytes.get(),
             errors = errors.get(),
+            copiedPaths = copiedPaths.toList(),
         )
     }
 
     /**
-     * Fast GitHub Desktop-style bulk import of an entire SAF folder tree into `repoDir/targetSubPath`.
-     * Uses bulk `DocumentsContract` cursor queries and bounded parallel streaming IO.
+     * Streaming GitHub Desktop-style bulk import of an entire SAF folder tree into `repoDir/targetSubPath`.
+     * Scans subdirectories concurrently with BFS while copy workers IMMEDIATELY stream files to disk
+     * (no waiting for the full 10,000-file scan to finish first, zero coroutine bloat, reused 32 KB buffers).
      * Always skips `.git` to protect repository metadata; optionally skips heavy build/cache folders.
      */
     suspend fun importFolderToRepo(
@@ -190,20 +226,11 @@ class LocalFolderBridge(private val context: Context) {
         targetSubPath: String,
         includeRootFolderName: Boolean,
         skipHeavyBuildDirs: Boolean,
-        onProgress: (done: Int, total: Int, currentPath: String) -> Unit = { _, _, _ -> },
+        onProgress: (ImportProgress) -> Unit = {},
     ): ImportResult = withContext(Dispatchers.IO) {
         val skippedDirs = if (skipHeavyBuildDirs) HEAVY_BUILD_DIRS else emptySet()
-        val entries = linkedMapOf<String, SafDocEntry>()
+        val rootCanonical = repoDir.canonicalFile
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        onProgress(0, 0, "Scanning folder...")
-        walkSafDirectory(
-            treeUri = treeUri,
-            parentDocId = rootDocId,
-            prefix = "",
-            skipDirNames = skippedDirs,
-            out = entries,
-        )
-
         val folderPrefix = buildList {
             val sub = targetSubPath.trim().trim('/')
             if (sub.isNotEmpty()) add(sub)
@@ -213,65 +240,144 @@ class LocalFolderBridge(private val context: Context) {
             }
         }.joinToString("/")
 
-        var foldersCreated = 0
-        val fileEntries = mutableListOf<SafDocEntry>()
-        for (entry in entries.values) {
-            val destRel = if (folderPrefix.isEmpty()) entry.relativePath else "$folderPrefix/${entry.relativePath}"
-            if (entry.isDirectory) {
-                runCatching {
-                    val dir = safeResolve(repoDir, destRel)
-                    if (!dir.exists() && dir.mkdirs()) {
-                        foldersCreated++
-                    }
-                }
-            } else {
-                fileEntries.add(entry.copy(relativePath = destRel))
-            }
-        }
-
-        val total = fileEntries.size
-        if (total == 0) {
-            return@withContext ImportResult(foldersCreated = foldersCreated)
-        }
-
+        val dirChannel = Channel<Pair<String, String>>(Channel.UNLIMITED)
+        val fileChannel = Channel<SafDocEntry>(Channel.UNLIMITED)
+        val pendingDirs = AtomicInteger(1)
+        val scanningActive = AtomicBoolean(true)
+        val discoveredFiles = AtomicInteger(0)
+        val foldersCreated = AtomicInteger(0)
         val copied = AtomicInteger(0)
         val bytes = AtomicLong(0L)
         val errors = AtomicInteger(0)
-        val doneCount = AtomicInteger(0)
         val lastReportMs = AtomicLong(0L)
-        val semaphore = Semaphore(PARALLEL_COPY_WORKERS)
+        val createdDirs = ConcurrentHashMap.newKeySet<String>()
+        val copiedPaths = ConcurrentLinkedQueue<String>()
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
 
-        coroutineScope {
-            fileEntries.map { entry ->
-                async {
-                    semaphore.withPermit {
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
-                        val ok = runCatching {
-                            val dest = safeResolve(repoDir, entry.relativePath)
-                            dest.parentFile?.mkdirs()
-                            val written = copyUriToFile(docUri, dest)
-                            bytes.addAndGet(written)
-                            copied.incrementAndGet()
-                            true
-                        }.getOrDefault(false)
-                        if (!ok) errors.incrementAndGet()
+        fun maybeEmitProgress(currentName: String, force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prev = lastReportMs.get()
+            if (!force && now - prev < PROGRESS_THROTTLE_MS) return
+            if (force || lastReportMs.compareAndSet(prev, now)) {
+                onProgress(
+                    ImportProgress(
+                        copied = copied.get(),
+                        totalDiscovered = discoveredFiles.get(),
+                        bytesCopied = bytes.get(),
+                        isScanning = scanningActive.get(),
+                        currentName = currentName,
+                    ),
+                )
+            }
+        }
 
-                        val done = doneCount.incrementAndGet()
-                        val now = System.currentTimeMillis()
-                        if (done == total || done == 1 || done % 10 == 0 || now - lastReportMs.get() >= PROGRESS_THROTTLE_MS) {
-                            lastReportMs.set(now)
-                            onProgress(done, total, entry.relativePath)
+        maybeEmitProgress("Starting scan...", force = true)
+        dirChannel.trySend(rootDocId to "")
+
+        try {
+            coroutineScope {
+                // Parallel BFS directory scanners
+                val scanners = List(PARALLEL_SCAN_WORKERS) {
+                    launch(Dispatchers.IO) {
+                        for ((parentDocId, prefix) in dirChannel) {
+                            currentCoroutineContext().ensureActive()
+                            try {
+                                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                                runCatching {
+                                    context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                                        val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                        val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                        val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                        val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                                        if (idIdx < 0 || nameIdx < 0 || mimeIdx < 0) return@use
+
+                                        while (cursor.moveToNext()) {
+                                            currentCoroutineContext().ensureActive()
+                                            val docId = cursor.getString(idIdx) ?: continue
+                                            val rawName = cursor.getString(nameIdx) ?: continue
+                                            if (rawName == ".git") continue
+                                            val mime = cursor.getString(mimeIdx).orEmpty()
+                                            val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                                            val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                                            if (isDir && skippedDirs.contains(rawName)) continue
+
+                                            val safeName = sanitizeSegment(rawName)
+                                            if (safeName.isBlank() || safeName == "." || safeName == "..") continue
+                                            val innerRel = if (prefix.isEmpty()) safeName else "$prefix/$safeName"
+                                            val destRel = if (folderPrefix.isEmpty()) innerRel else "$folderPrefix/$innerRel"
+
+                                            if (isDir) {
+                                                val dir = resolveUnderRoot(rootCanonical, destRel)
+                                                if (createdDirs.add(dir.path)) {
+                                                    runCatching {
+                                                        if (!dir.exists() && dir.mkdirs()) {
+                                                            foldersCreated.incrementAndGet()
+                                                        }
+                                                    }
+                                                }
+                                                pendingDirs.incrementAndGet()
+                                                dirChannel.trySend(docId to innerRel)
+                                            } else {
+                                                discoveredFiles.incrementAndGet()
+                                                fileChannel.trySend(SafDocEntry(docId, destRel, false, mime, size))
+                                            }
+                                        }
+                                    }
+                                }
+                                maybeEmitProgress(prefix.ifEmpty { "root" })
+                            } finally {
+                                if (pendingDirs.decrementAndGet() == 0) {
+                                    scanningActive.set(false)
+                                    dirChannel.close()
+                                    fileChannel.close()
+                                }
+                            }
                         }
                     }
                 }
-            }.awaitAll()
+
+                // Fixed copy worker pool draining discovered files immediately while scan runs
+                val copiers = List(PARALLEL_COPY_WORKERS) {
+                    launch(Dispatchers.IO) {
+                        val buffer = ByteArray(COPY_BUFFER_BYTES)
+                        for (entry in fileChannel) {
+                            currentCoroutineContext().ensureActive()
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+                            val ok = runCatching {
+                                val dest = resolveUnderRoot(rootCanonical, entry.relativePath)
+                                ensureParentDirCached(dest, createdDirs)
+                                val written = copyUriToFileFast(docUri, dest, buffer)
+                                bytes.addAndGet(written)
+                                copied.incrementAndGet()
+                                copiedPaths.add(entry.relativePath)
+                                true
+                            }.getOrDefault(false)
+                            if (!ok) errors.incrementAndGet()
+                            maybeEmitProgress(entry.relativePath.substringAfterLast('/'))
+                        }
+                    }
+                }
+
+                scanners.forEach { it.join() }
+                copiers.forEach { it.join() }
+            }
+        } finally {
+            dirChannel.close()
+            fileChannel.close()
         }
 
+        maybeEmitProgress("Done", force = true)
         ImportResult(
             filesCopied = copied.get(),
-            foldersCreated = foldersCreated,
+            foldersCreated = foldersCreated.get(),
             bytesCopied = bytes.get(),
             errors = errors.get(),
+            copiedPaths = copiedPaths.toList(),
         )
     }
 
@@ -434,6 +540,39 @@ class LocalFolderBridge(private val context: Context) {
                 deletedFromFolder = deletedFromFolder,
             )
         }
+
+    private fun copyUriToFileFast(srcUri: Uri, destFile: File, buffer: ByteArray): Long {
+        val input = context.contentResolver.openInputStream(srcUri)
+            ?: error("Unable to open selected file")
+        return input.use { rawIn ->
+            FileOutputStream(destFile).use { rawOut ->
+                var total = 0L
+                while (true) {
+                    val read = rawIn.read(buffer)
+                    if (read == -1) break
+                    rawOut.write(buffer, 0, read)
+                    total += read
+                }
+                total
+            }
+        }
+    }
+
+    private fun resolveUnderRoot(rootCanonical: File, relativePath: String): File {
+        val clean = relativePath.trim().trimStart('/')
+        require(clean.isNotEmpty() && !clean.contains('\u0000')) { "Invalid path" }
+        val parts = clean.split('/')
+        require(parts.none { it == ".." || it == "." }) { "Invalid path traversal" }
+        return File(rootCanonical, clean)
+    }
+
+    private fun ensureParentDirCached(destFile: File, createdDirs: MutableSet<String>) {
+        val parent = destFile.parentFile ?: return
+        val path = parent.path
+        if (createdDirs.add(path)) {
+            if (!parent.exists()) parent.mkdirs()
+        }
+    }
 
     private fun copyUriToFile(srcUri: Uri, destFile: File): Long {
         val input = context.contentResolver.openInputStream(srcUri)
@@ -703,8 +842,10 @@ class LocalFolderBridge(private val context: Context) {
 
     companion object {
         private const val IO_BUFFER_BYTES = 64 * 1024
-        private const val PARALLEL_COPY_WORKERS = 4
-        private const val PROGRESS_THROTTLE_MS = 120L
+        private const val COPY_BUFFER_BYTES = 32 * 1024
+        private const val PARALLEL_SCAN_WORKERS = 6
+        private const val PARALLEL_COPY_WORKERS = 8
+        private const val PROGRESS_THROTTLE_MS = 140L
 
         val HEAVY_BUILD_DIRS = setOf(
             "node_modules",

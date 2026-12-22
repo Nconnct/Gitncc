@@ -15,8 +15,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +42,7 @@ import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -92,6 +95,7 @@ fun RepoWorkspaceScreen(
     resolveFolderName: (Uri) -> String = { "Selected Folder" },
     onImportFiles: (List<Uri>, Boolean) -> Unit = { _, _ -> },
     onImportFolder: (Uri, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
+    onCancelImport: () -> Unit = {},
     onInspectCommitDiff: (String) -> Unit,
     onCreateBranch: (String) -> Unit,
     onCheckoutBranch: (String) -> Unit,
@@ -219,13 +223,31 @@ fun RepoWorkspaceScreen(
                         } else {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
-                        if (state.busyMessage.isNotBlank()) {
-                            Text(
-                                text = state.busyMessage,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            )
+                        if (state.busyMessage.isNotBlank() || state.canCancelImport) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = state.busyMessage,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (state.canCancelImport) {
+                                    TextButton(
+                                        onClick = onCancelImport,
+                                        modifier = Modifier.testTag("cancel_import_button"),
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -392,6 +392,62 @@ class GitNconnectUnitTest {
         assertTrue(GitEngine.isAuthFailure("not authorized"))
     }
 
+    @Test
+    fun gitEngine_stagePaths_handlesThousandsOfSmallFilesWithProgressAndGitIgnore() = runTest {
+        val engine = GitEngine()
+        val bareRemoteDir = tempFolder.newFolder("bulk-origin.git")
+        org.eclipse.jgit.api.Git.init().setBare(true).setDirectory(bareRemoteDir).setInitialBranch("main").call().close()
+        val remoteUrl = bareRemoteDir.toURI().toString()
+
+        val repoDir = tempFolder.newFolder("bulk-repo")
+        engine.initRepository(
+            repoDir = repoDir,
+            repoName = "bulk-repo",
+            defaultBranch = "main",
+            createInitialCommit = true,
+            authorName = "Bulk Dev",
+            authorEmail = "bulk@gitnconnect.local",
+            remoteUrl = remoteUrl,
+        )
+
+        // Add .gitignore rule to verify stagePaths respects ignored files
+        File(repoDir, ".gitignore").writeText("ignored/\n*.tmp\n")
+        val paths = mutableListOf(".gitignore")
+        val fileCount = 1500
+        for (i in 0 until fileCount) {
+            val sub = "pkg_${i / 50}"
+            val dir = File(repoDir, sub)
+            if (!dir.exists()) dir.mkdirs()
+            val rel = "$sub/file_$i.txt"
+            File(repoDir, rel).writeText("content $i\n")
+            paths.add(rel)
+        }
+        val ignoredDir = File(repoDir, "ignored").apply { mkdirs() }
+        File(ignoredDir, "cache.dat").writeText("skip me")
+        File(repoDir, "scratch.tmp").writeText("skip me too")
+        paths.add("ignored/cache.dat")
+        paths.add("scratch.tmp")
+
+        val progressEvents = mutableListOf<Pair<Int, Int>>()
+        val stagedCount = engine.stagePaths(repoDir, paths) { done, total ->
+            progressEvents.add(done to total)
+        }
+
+        assertEquals(fileCount + 1, stagedCount)
+        assertTrue("Expected live progress callbacks", progressEvents.isNotEmpty())
+        assertEquals(paths.size, progressEvents.last().first)
+
+        val status = engine.getStatus(repoDir)
+        assertEquals(fileCount + 1, status.staged.size)
+        assertFalse(status.staged.any { it.path.startsWith("ignored/") || it.path.endsWith(".tmp") })
+
+        val commit = engine.commit(repoDir, "feat: import $fileCount files", "Bulk Dev", "bulk@gitnconnect.local")
+        assertTrue(commit.sha.isNotBlank())
+
+        val pushRes = engine.push(repoDir)
+        assertTrue("Expected bulk push to succeed: ${pushRes.message}", pushRes.success)
+    }
+
     private fun buildTestGgufHeader(
         architecture: String,
         modelName: String,
