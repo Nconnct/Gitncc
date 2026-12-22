@@ -538,12 +538,6 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                         viewModel.reconnectGitHub()
                         navigateTopLevel(GitHubRoute)
                     },
-                    onSelectAiTarget = viewModel::selectAiWorkflowTarget,
-                    onGenerateAiWorkflow = viewModel::generateAiWorkflowYaml,
-                    onUpdateGeneratedYaml = viewModel::updateGeneratedWorkflowYaml,
-                    onUpdateGeneratedFileName = viewModel::updateGeneratedWorkflowFileName,
-                    onPushGeneratedWorkflow = viewModel::pushGeneratedWorkflowToGitHub,
-                    onClearGeneratedWorkflow = viewModel::clearGeneratedWorkflow,
                     onNotify = viewModel::emitMessage,
                 )
             }
@@ -594,6 +588,9 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onCreateFile = viewModel::createNewFile,
                     onCreateFolder = viewModel::createNewFolder,
                     onDeleteEntry = viewModel::deleteFileEntry,
+                    resolveFolderName = viewModel::resolveFolderName,
+                    onImportFiles = viewModel::importFilesIntoRepo,
+                    onImportFolder = viewModel::importFolderIntoRepo,
                     onInspectCommitDiff = viewModel::inspectCommitDiff,
                     onCreateBranch = viewModel::createBranch,
                     onCheckoutBranch = viewModel::checkoutBranch,

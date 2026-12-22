@@ -228,33 +228,11 @@ class GitNconnectUnitTest {
         assertFalse(com.example.github.GitHubApiClient.hasDeleteRepoScope("repo, workflow, read:user"))
         assertFalse(com.example.github.GitHubApiClient.hasDeleteRepoScope(""))
 
-        val selectedManifests = com.example.ai.WorkflowAiEngine.selectKeyManifestPaths(
-            listOf(
-                "README.md",
-                "src/main/java/App.kt",
-                "build.gradle.kts",
-                "app/build.gradle.kts",
-                "node_modules/react/package.json",
-                "src-tauri/tauri.conf.json",
-                "desktop/App.csproj",
-                "ios/Runner/Info.plist",
-                "random/notes.txt",
-            ),
-        )
-        assertTrue(selectedManifests.contains("build.gradle.kts"))
-        assertTrue(selectedManifests.contains("src-tauri/tauri.conf.json"))
-        assertTrue(selectedManifests.contains("desktop/App.csproj"))
-        assertFalse(selectedManifests.any { it.contains("node_modules/") })
-        assertFalse(selectedManifests.contains("random/notes.txt"))
-
-        assertEquals(
-            "build-windows-exe.yml",
-            com.example.ai.WorkflowAiEngine.sanitizeWorkflowFileName("Build Windows EXE"),
-        )
-        assertEquals(
-            "android.yml",
-            com.example.ai.WorkflowAiEngine.sanitizeWorkflowFileName(".github/workflows/android.yml"),
-        )
+        assertEquals("512 B", LocalFolderBridge.formatByteSize(512L))
+        assertEquals("2.0 KB", LocalFolderBridge.formatByteSize(2048L))
+        assertEquals("1.5 MB", LocalFolderBridge.formatByteSize((1.5 * 1024 * 1024).toLong()))
+        assertTrue(LocalFolderBridge.HEAVY_BUILD_DIRS.contains("node_modules"))
+        assertTrue(LocalFolderBridge.HEAVY_BUILD_DIRS.contains("build"))
 
         assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("outputs/apk/app-debug.apk"))
         assertTrue(com.example.github.ApkDownloadHelper.isExtractableBuildFile("dist/setup.exe"))

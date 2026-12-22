@@ -6,9 +6,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiStreamEvent
 import com.example.ai.DeviceMemorySummary
-import com.example.ai.GeneratedWorkflowResult
-import com.example.ai.WorkflowAiEngine
-import com.example.ai.WorkflowTarget
 import com.example.data.GitNconnectRepository
 import com.example.data.local.AiProviderEntity
 import com.example.data.local.LocalModelEntity
@@ -72,6 +69,7 @@ data class RepoWorkspaceUiState(
     val repoDependencies: List<ProjectDependency> = emptyList(),
     val isBusy: Boolean = false,
     val busyMessage: String = "",
+    val importProgress: Float? = null,
     val draftCommitMessage: String = "",
     val selectedCommitSha: String? = null,
     val selectedCommitDiff: String = "",
@@ -133,17 +131,10 @@ data class ActionsUiState(
     val isLoading: Boolean = false,
     val isTriggering: Boolean = false,
     val error: String? = null,
-    val selectedAiTarget: WorkflowTarget = WorkflowTarget.AUTO,
-    val isGeneratingWorkflow: Boolean = false,
-    val aiWorkflowStatusText: String = "",
-    val generatedWorkflow: GeneratedWorkflowResult? = null,
-    val aiWorkflowError: String? = null,
-    val isPushingWorkflow: Boolean = false,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = GitNconnectRepository(application)
-    private val workflowAiEngine by lazy { WorkflowAiEngine(application.applicationContext) }
 
     val repositories: StateFlow<List<RepositoryEntity>> = repository.repositories
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -963,127 +954,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- AI Workflow .yml Generator (Firebase AI Logic) ---
-
-    fun selectAiWorkflowTarget(target: WorkflowTarget) {
-        _actionsState.update { it.copy(selectedAiTarget = target) }
-    }
-
-    fun generateAiWorkflowYaml() {
-        val state = _actionsState.value
-        val repo = state.selectedRepo ?: return
-        val branch = state.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
-        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
-        val target = state.selectedAiTarget
-
-        viewModelScope.launch {
-            _actionsState.update {
-                it.copy(
-                    isGeneratingWorkflow = true,
-                    aiWorkflowError = null,
-                    aiWorkflowStatusText = "Scanning ${repo.name} files & manifests...",
-                )
-            }
-            val snapshot = repository.scanRepoForWorkflowAi(owner, repo.name, repo.fullName, branch)
-                .getOrElse { err ->
-                    val msg = err.message ?: "Failed to scan repository files"
-                    _actionsState.update {
-                        it.copy(
-                            isGeneratingWorkflow = false,
-                            aiWorkflowStatusText = "",
-                            aiWorkflowError = msg,
-                        )
-                    }
-                    emitMessage(msg)
-                    return@launch
-                }
-
-            _actionsState.update {
-                it.copy(
-                    aiWorkflowStatusText = "Reading ${snapshot.manifestContents.size} manifests (${snapshot.filePaths.size} files) & writing .yml...",
-                )
-            }
-
-            workflowAiEngine.generateWorkflow(snapshot, target)
-                .onSuccess { result ->
-                    _actionsState.update {
-                        it.copy(
-                            isGeneratingWorkflow = false,
-                            aiWorkflowStatusText = "",
-                            generatedWorkflow = result,
-                            aiWorkflowError = null,
-                        )
-                    }
-                    emitMessage("Generated .github/workflows/${result.workflowFileName}")
-                }
-                .onFailure { err ->
-                    val msg = err.message ?: "AI workflow generation failed"
-                    _actionsState.update {
-                        it.copy(
-                            isGeneratingWorkflow = false,
-                            aiWorkflowStatusText = "",
-                            aiWorkflowError = msg,
-                        )
-                    }
-                    emitMessage(msg)
-                }
-        }
-    }
-
-    fun updateGeneratedWorkflowYaml(newYaml: String) {
-        _actionsState.update { state ->
-            val current = state.generatedWorkflow ?: return@update state
-            state.copy(generatedWorkflow = current.copy(yamlContent = newYaml))
-        }
-    }
-
-    fun updateGeneratedWorkflowFileName(newName: String) {
-        _actionsState.update { state ->
-            val current = state.generatedWorkflow ?: return@update state
-            state.copy(generatedWorkflow = current.copy(workflowFileName = newName))
-        }
-    }
-
-    fun pushGeneratedWorkflowToGitHub() {
-        val state = _actionsState.value
-        val repo = state.selectedRepo ?: return
-        val draft = state.generatedWorkflow ?: return
-        val branch = state.selectedBranch.ifBlank { repo.defaultBranch.ifBlank { "main" } }
-        val owner = repo.ownerLogin.ifBlank { repo.fullName.substringBefore('/') }
-
-        viewModelScope.launch {
-            _actionsState.update { it.copy(isPushingWorkflow = true, aiWorkflowError = null) }
-            repository.commitCustomWorkflow(
-                owner = owner,
-                repo = repo.name,
-                branch = branch,
-                fileName = draft.workflowFileName,
-                yamlContent = draft.yamlContent,
-            ).onSuccess { committedPath ->
-                _actionsState.update {
-                    it.copy(
-                        isPushingWorkflow = false,
-                        generatedWorkflow = null,
-                        aiWorkflowError = null,
-                    )
-                }
-                emitMessage("Pushed $committedPath to ${repo.name} ($branch)")
-                delay(1500L)
-                refreshActionsData(repo)
-            }.onFailure { err ->
-                val msg = err.message ?: "Failed to push workflow to GitHub"
-                _actionsState.update { it.copy(isPushingWorkflow = false, aiWorkflowError = msg) }
-                emitMessage(msg)
-            }
-        }
-    }
-
-    fun clearGeneratedWorkflow() {
-        _actionsState.update {
-            it.copy(generatedWorkflow = null, aiWorkflowError = null, aiWorkflowStatusText = "")
-        }
-    }
-
     fun createGitHubRepoAndClone(
         name: String,
         description: String,
@@ -1282,9 +1152,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshWorkspaceInternal(
         repo: RepositoryEntity,
         keepCurrentPath: Boolean = true,
+        skipLinkedFolderSync: Boolean = false,
     ) {
         val subPath = if (keepCurrentPath) _workspace.value.currentSubPath else ""
-        val status = runCatching { repository.getStatus(repo) }.getOrNull()
+        val status = runCatching {
+            repository.getStatus(repo, skipLinkedFolderSync = skipLinkedFolderSync)
+        }.getOrNull()
         val commits = runCatching { repository.getCommits(repo) }.getOrDefault(emptyList())
         val branches = runCatching { repository.getBranches(repo) }.getOrDefault(emptyList())
         val files = runCatching { repository.listFiles(repo, subPath) }.getOrDefault(emptyList())
@@ -1302,6 +1175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repoDependencies = deps,
                 isBusy = false,
                 busyMessage = "",
+                importProgress = null,
             )
         }
     }
@@ -1605,9 +1479,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess {
                     closeEditorTab(relativePath)
                     emitMessage("Deleted $relativePath")
-                    refreshWorkspaceInternal(repo)
+                    refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
                 }
                 .onFailure { emitMessage(it.message ?: "Delete failed") }
+        }
+    }
+
+    fun importFilesIntoRepo(uris: List<Uri>, autoStage: Boolean = true) {
+        val repo = _workspace.value.repo ?: return
+        if (uris.isEmpty()) return
+        val targetSubPath = _workspace.value.currentSubPath
+        viewModelScope.launch {
+            _workspace.update {
+                it.copy(
+                    isBusy = true,
+                    importProgress = 0f,
+                    busyMessage = "Importing ${uris.size} file${if (uris.size == 1) "" else "s"}...",
+                )
+            }
+            runCatching {
+                repository.importFilesToRepo(
+                    repo = repo,
+                    targetSubPath = targetSubPath,
+                    uris = uris,
+                    autoStage = autoStage,
+                    onProgress = { done, total, current ->
+                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+                        val label = if (current == "Staging imported files...") {
+                            "Staging $done files..."
+                        } else {
+                            "Imported $done/$total • ${current.substringAfterLast('/')}"
+                        }
+                        _workspace.update {
+                            it.copy(isBusy = true, importProgress = frac, busyMessage = label)
+                        }
+                    },
+                )
+            }.onSuccess { result ->
+                val sizeLabel = com.example.sync.LocalFolderBridge.formatByteSize(result.bytesCopied)
+                val destLabel = if (targetSubPath.isBlank()) "/" else "/$targetSubPath"
+                val errSuffix = if (result.errors > 0) " (${result.errors} skipped)" else ""
+                val stageSuffix = if (autoStage && result.filesCopied > 0) " • Staged" else ""
+                emitMessage("Added ${result.filesCopied} file${if (result.filesCopied == 1) "" else "s"} ($sizeLabel) to $destLabel$stageSuffix$errSuffix")
+                refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
+            }.onFailure { err ->
+                _workspace.update { it.copy(isBusy = false, importProgress = null, busyMessage = "") }
+                emitMessage(err.message ?: "Failed to import files")
+            }
+        }
+    }
+
+    fun importFolderIntoRepo(
+        treeUri: Uri,
+        includeRootFolderName: Boolean,
+        skipHeavyBuildDirs: Boolean,
+        autoStage: Boolean = true,
+    ) {
+        val repo = _workspace.value.repo ?: return
+        val targetSubPath = _workspace.value.currentSubPath
+        val folderName = resolveFolderName(treeUri)
+        viewModelScope.launch {
+            _workspace.update {
+                it.copy(
+                    isBusy = true,
+                    importProgress = null,
+                    busyMessage = "Scanning '$folderName'...",
+                )
+            }
+            runCatching {
+                repository.importFolderToRepo(
+                    repo = repo,
+                    targetSubPath = targetSubPath,
+                    treeUri = treeUri,
+                    includeRootFolderName = includeRootFolderName,
+                    skipHeavyBuildDirs = skipHeavyBuildDirs,
+                    autoStage = autoStage,
+                    onProgress = { done, total, current ->
+                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+                        val label = when {
+                            total == 0 -> "Scanning '$folderName'..."
+                            current == "Staging imported files..." -> "Staging $done files..."
+                            else -> "Copying $done/$total • ${current.substringAfterLast('/')}"
+                        }
+                        _workspace.update {
+                            it.copy(isBusy = true, importProgress = frac, busyMessage = label)
+                        }
+                    },
+                )
+            }.onSuccess { result ->
+                val sizeLabel = com.example.sync.LocalFolderBridge.formatByteSize(result.bytesCopied)
+                val destLabel = buildString {
+                    append('/')
+                    if (targetSubPath.isNotBlank()) append(targetSubPath)
+                    if (includeRootFolderName) {
+                        if (targetSubPath.isNotBlank()) append('/')
+                        append(folderName)
+                    }
+                }
+                val errSuffix = if (result.errors > 0) " (${result.errors} errors)" else ""
+                val stageSuffix = if (autoStage && result.filesCopied > 0) " • Staged" else ""
+                emitMessage("Added ${result.filesCopied} files ($sizeLabel) to $destLabel$stageSuffix$errSuffix")
+                refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
+            }.onFailure { err ->
+                _workspace.update { it.copy(isBusy = false, importProgress = null, busyMessage = "") }
+                emitMessage(err.message ?: "Failed to import folder")
+            }
         }
     }
 

@@ -33,8 +33,6 @@ import com.example.git.GitSyncResult
 import com.example.git.RepoFileEntry
 import com.example.git.SshKeyGenerator
 import com.example.data.local.PendingDeviceFlowRecord
-import com.example.ai.ProjectManifestSnapshot
-import com.example.ai.WorkflowAiEngine
 import com.example.github.ApkDownloadHelper
 import com.example.github.ApkProjectType
 import com.example.github.DevicePollResult
@@ -51,6 +49,7 @@ import com.example.github.GitHubWorkflow
 import com.example.github.GitHubWorkflowJob
 import com.example.github.GitHubWorkflowRun
 import com.example.github.SavedApkResult
+import com.example.sync.ImportResult
 import com.example.sync.LocalFolderBridge
 import com.example.sync.SyncScheduler
 import kotlinx.coroutines.Dispatchers
@@ -535,49 +534,6 @@ class GitNconnectRepository(private val context: Context) {
         projectType: ApkProjectType,
     ): Result<String> =
         withGitHubToken { token -> githubActions.commitApkBuildWorkflow(token, owner, repo, branch, projectType) }
-
-    suspend fun scanRepoForWorkflowAi(
-        owner: String,
-        repo: String,
-        fullName: String,
-        branch: String,
-    ): Result<ProjectManifestSnapshot> = withGitHubToken { token ->
-        val tree = githubActions.listRepoFileTree(token, owner, repo, branch)
-            .getOrElse { return@withGitHubToken Result.failure(it) }
-        val keyPaths = WorkflowAiEngine.selectKeyManifestPaths(tree)
-        val contents = linkedMapOf<String, String>()
-        for (path in keyPaths) {
-            val text = githubActions.readRepoFileText(token, owner, repo, path, branch, maxChars = 3500)
-            if (!text.isNullOrBlank()) {
-                contents[path] = text
-            }
-        }
-        Result.success(
-            ProjectManifestSnapshot(
-                repoFullName = fullName,
-                branch = branch,
-                filePaths = tree,
-                manifestContents = contents,
-            ),
-        )
-    }
-
-    suspend fun commitCustomWorkflow(
-        owner: String,
-        repo: String,
-        branch: String,
-        fileName: String,
-        yamlContent: String,
-    ): Result<String> = withGitHubToken { token ->
-        githubActions.commitCustomWorkflowFile(
-            token = token,
-            owner = owner,
-            repo = repo,
-            branch = branch,
-            fileName = fileName,
-            yamlContent = yamlContent,
-        )
-    }
 
     suspend fun downloadAndSaveArtifact(
         artifact: GitHubArtifact,
@@ -1124,9 +1080,9 @@ class GitNconnectRepository(private val context: Context) {
 
     suspend fun getRepository(repoId: String): RepositoryEntity? = repoDao.getById(repoId)
 
-    suspend fun getStatus(repo: RepositoryEntity): GitStatusSummary {
+    suspend fun getStatus(repo: RepositoryEntity, skipLinkedFolderSync: Boolean = false): GitStatusSummary {
         val dir = File(repo.localPath)
-        if (repo.linkedFolderUri.isNotBlank()) {
+        if (!skipLinkedFolderSync && repo.linkedFolderUri.isNotBlank()) {
             runCatching { folderBridge.syncFolderToRepo(Uri.parse(repo.linkedFolderUri), dir) }
         }
         val status = gitEngine.getStatus(dir)
@@ -1221,9 +1177,54 @@ class GitNconnectRepository(private val context: Context) {
     suspend fun deleteWorkspaceEntry(repo: RepositoryEntity, path: String) {
         val dir = File(repo.localPath)
         gitEngine.deleteEntry(dir, path)
-        if (repo.linkedFolderUri.isNotBlank()) {
-            runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
+    }
+
+    fun resolveDocumentName(uri: Uri): String = folderBridge.resolveDocumentDisplayName(uri)
+
+    suspend fun importFilesToRepo(
+        repo: RepositoryEntity,
+        targetSubPath: String,
+        uris: List<Uri>,
+        autoStage: Boolean,
+        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> },
+    ): ImportResult {
+        val dir = File(repo.localPath)
+        val result = folderBridge.importFilesToRepo(
+            uris = uris,
+            repoDir = dir,
+            targetSubPath = targetSubPath,
+            onProgress = onProgress,
+        )
+        if (autoStage && result.filesCopied > 0) {
+            onProgress(result.filesCopied, uris.size, "Staging imported files...")
+            runCatching { gitEngine.stageAll(dir) }
         }
+        return result
+    }
+
+    suspend fun importFolderToRepo(
+        repo: RepositoryEntity,
+        targetSubPath: String,
+        treeUri: Uri,
+        includeRootFolderName: Boolean,
+        skipHeavyBuildDirs: Boolean,
+        autoStage: Boolean,
+        onProgress: (done: Int, total: Int, currentPath: String) -> Unit = { _, _, _ -> },
+    ): ImportResult {
+        val dir = File(repo.localPath)
+        val result = folderBridge.importFolderToRepo(
+            treeUri = treeUri,
+            repoDir = dir,
+            targetSubPath = targetSubPath,
+            includeRootFolderName = includeRootFolderName,
+            skipHeavyBuildDirs = skipHeavyBuildDirs,
+            onProgress = onProgress,
+        )
+        if (autoStage && result.filesCopied > 0) {
+            onProgress(result.filesCopied, result.filesCopied, "Staging imported files...")
+            runCatching { gitEngine.stageAll(dir) }
+        }
+        return result
     }
 
     suspend fun scanRepoDependencies(repo: RepositoryEntity): List<ProjectDependency> =

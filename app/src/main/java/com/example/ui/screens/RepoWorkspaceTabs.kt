@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.DriveFolderUpload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
@@ -46,10 +47,12 @@ import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -431,6 +434,7 @@ private fun ChangeRow(
 @Composable
 fun WorkspaceFilesTab(
     state: RepoWorkspaceUiState,
+    resolveFolderName: (Uri) -> String = { "Selected Folder" },
     onNavigateDirectory: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onSelectEditorTab: (String) -> Unit,
@@ -442,11 +446,39 @@ fun WorkspaceFilesTab(
     onCreateFile: (String, String) -> Unit,
     onCreateFolder: (String) -> Unit,
     onDeleteEntry: (String) -> Unit,
+    onImportFiles: (List<Uri>, Boolean) -> Unit = { _, _ -> },
+    onImportFolder: (Uri, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
 ) {
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newEntryName by remember { mutableStateOf("") }
     var newFileTemplateCode by remember { mutableStateOf("") }
+
+    var pendingImportFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var includeRootFolderName by remember { mutableStateOf(false) }
+    var skipHeavyBuildDirs by remember { mutableStateOf(false) }
+    var autoStageImport by remember { mutableStateOf(true) }
+
+    val multiFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+        onResult = { uris ->
+            if (uris.isNotEmpty()) {
+                onImportFiles(uris, true)
+            }
+        },
+    )
+
+    val importFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+        onResult = { uri ->
+            if (uri != null) {
+                pendingImportFolderUri = uri
+                includeRootFolderName = state.currentSubPath.isNotBlank()
+                skipHeavyBuildDirs = false
+                autoStageImport = true
+            }
+        },
+    )
 
     AnimatedContent(
         targetState = state.openFilePath != null,
@@ -528,11 +560,74 @@ fun WorkspaceFilesTab(
             }
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilledTonalButton(
+                onClick = { multiFilePicker.launch(arrayOf("*/*")) },
+                enabled = !state.isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("import_files_button"),
+            ) {
+                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Add Files", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = { importFolderPicker.launch(null) },
+                enabled = !state.isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("import_folder_button"),
+            ) {
+                Icon(Icons.Rounded.DriveFolderUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Add Folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (state.files.isEmpty()) {
+                item {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DriveFolderUpload,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp),
+                            )
+                            Text("This folder is empty", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Pick files or an entire project folder from your device to copy everything straight into this repository.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
             items(state.files, key = { it.relativePath }) { entry ->
                 val detected = if (!entry.isDirectory) LanguageRegistry.detectLanguage(entry.relativePath) else null
                 Surface(
@@ -671,6 +766,101 @@ fun WorkspaceFilesTab(
                         showNewFolderDialog = false
                     },
                 ) { Text("Cancel") }
+            },
+        )
+    }
+
+    pendingImportFolderUri?.let { folderUri ->
+        val folderName = remember(folderUri) { resolveFolderName(folderUri) }
+        val currentDir = if (state.currentSubPath.isBlank()) "/" else "/${state.currentSubPath}"
+        val destPreview = if (includeRootFolderName) {
+            if (state.currentSubPath.isBlank()) "/$folderName" else "/${state.currentSubPath}/$folderName"
+        } else {
+            currentDir
+        }
+        AlertDialog(
+            onDismissRequest = { pendingImportFolderUri = null },
+            title = { Text("Add Folder '$folderName'") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Files will be copied fast straight into $destPreview. The .git folder is always skipped to protect history.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { includeRootFolderName = !includeRootFolderName }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Checkbox(
+                            checked = includeRootFolderName,
+                            onCheckedChange = { includeRootFolderName = it },
+                        )
+                        Text(
+                            "Keep '$folderName/' wrapper folder",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { autoStageImport = !autoStageImport }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Checkbox(
+                            checked = autoStageImport,
+                            onCheckedChange = { autoStageImport = it },
+                        )
+                        Text(
+                            "Auto-stage files for commit",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { skipHeavyBuildDirs = !skipHeavyBuildDirs }
+                            .padding(vertical = 2.dp),
+                    ) {
+                        Checkbox(
+                            checked = skipHeavyBuildDirs,
+                            onCheckedChange = { skipHeavyBuildDirs = it },
+                        )
+                        Text(
+                            "Skip cache folders (node_modules, build, .gradle)",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val chosen = folderUri
+                        val wrap = includeRootFolderName
+                        val skip = skipHeavyBuildDirs
+                        val stage = autoStageImport
+                        pendingImportFolderUri = null
+                        onImportFolder(chosen, wrap, skip, stage)
+                    },
+                    modifier = Modifier.testTag("confirm_import_folder_button"),
+                ) {
+                    Text("Import All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImportFolderUri = null }) {
+                    Text("Cancel")
+                }
             },
         )
     }

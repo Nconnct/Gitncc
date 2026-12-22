@@ -88,6 +88,9 @@ fun RepoWorkspaceScreen(
     onCreateFile: (String, String) -> Unit,
     onCreateFolder: (String) -> Unit,
     onDeleteEntry: (String) -> Unit,
+    resolveFolderName: (Uri) -> String = { "Selected Folder" },
+    onImportFiles: (List<Uri>, Boolean) -> Unit = { _, _ -> },
+    onImportFolder: (Uri, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onInspectCommitDiff: (String) -> Unit,
     onCreateBranch: (String) -> Unit,
     onCheckoutBranch: (String) -> Unit,
@@ -203,7 +206,15 @@ fun RepoWorkspaceScreen(
             ) {
                 AnimatedVisibility(visible = state.isBusy) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        val progress = state.importProgress
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                         if (state.busyMessage.isNotBlank()) {
                             Text(
                                 text = state.busyMessage,
@@ -278,6 +289,7 @@ fun RepoWorkspaceScreen(
                             )
                             1 -> WorkspaceFilesTab(
                                 state = state,
+                                resolveFolderName = resolveFolderName,
                                 onNavigateDirectory = onNavigateDirectory,
                                 onOpenFile = onOpenFile,
                                 onSelectEditorTab = onSelectEditorTab,
@@ -289,6 +301,8 @@ fun RepoWorkspaceScreen(
                                 onCreateFile = onCreateFile,
                                 onCreateFolder = onCreateFolder,
                                 onDeleteEntry = onDeleteEntry,
+                                onImportFiles = onImportFiles,
+                                onImportFolder = onImportFolder,
                             )
                             2 -> WorkspaceHistoryAndConfigTab(
                                 repo = repo,
