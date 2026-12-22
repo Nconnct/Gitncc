@@ -856,15 +856,18 @@ class GitNconnectRepository(private val context: Context) {
         return entity
     }
 
-    suspend fun syncRepository(repoId: String): GitSyncResult {
+    suspend fun syncRepository(
+        repoId: String,
+        onProgress: (String) -> Unit = {},
+    ): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
         repoDao.updateSyncStatus(repoId, SyncStatus.SYNCING.name)
         val dir = File(repo.localPath)
         val userSettings = prefs.settings.first()
-        val (effectiveUser, effectiveToken) = resolveCredentials(repo, userSettings)
 
         var folderToRepoChanges = 0
         var autoCommitted = false
+        var autoCommitError: String? = null
 
         // 1. Mirror changes from user's local storage folder -> Git working tree
         if (repo.linkedFolderUri.isNotBlank()) {
@@ -877,6 +880,7 @@ class GitNconnectRepository(private val context: Context) {
         val preSyncStatus = runCatching { gitEngine.getStatus(dir) }.getOrNull()
         if (repo.autoCommitOnSync && preSyncStatus != null && !preSyncStatus.isClean && preSyncStatus.conflicts.isEmpty()) {
             runCatching {
+                onProgress("Auto-committing ${preSyncStatus.totalPendingCount} change(s)...")
                 gitEngine.stageAll(dir)
                 val diff = gitEngine.getWorkingTreeDiff(dir)
                 val autoMsg = if (repo.linkedFolderName.isNotBlank()) {
@@ -886,14 +890,18 @@ class GitNconnectRepository(private val context: Context) {
                 }
                 gitEngine.commit(dir, autoMsg, userSettings.authorName, userSettings.authorEmail)
                 autoCommitted = true
+            }.onFailure { err ->
+                autoCommitError = err.message ?: "Auto-commit failed"
             }
         }
 
-        // 3. Git pull + push with remote
-        val result = runCatching {
-            gitEngine.sync(dir, effectiveUser, effectiveToken)
-        }.getOrElse { err ->
-            GitSyncResult(false, message = err.message ?: "Sync failed", currentBranch = repo.currentBranch)
+        // 3. Git pull + push with remote (retries once if GitHub OAuth token expired)
+        val result = executeWithGitHubTokenRetry(repo, userSettings) { effectiveUser, effectiveToken ->
+            runCatching {
+                gitEngine.sync(dir, effectiveUser, effectiveToken, onProgress)
+            }.getOrElse { err ->
+                GitSyncResult(false, message = err.message ?: "Sync failed", currentBranch = repo.currentBranch)
+            }
         }
 
         // 4. Mirror updated repo files back to linked local storage folder
@@ -916,6 +924,7 @@ class GitNconnectRepository(private val context: Context) {
                 append(" • Folder '${repo.linkedFolderName}': $folderToRepoChanges→repo, $repoToFolderChanges→folder")
             }
             if (autoCommitted) append(" • Auto-committed")
+            if (!autoCommitError.isNullOrBlank()) append(" • Auto-commit failed: $autoCommitError")
         }
 
         val latestRepo = repoDao.getById(repo.id) ?: repo
@@ -943,15 +952,19 @@ class GitNconnectRepository(private val context: Context) {
         return result.copy(message = combinedMsg)
     }
 
-    suspend fun pullRepository(repoId: String): GitSyncResult {
+    suspend fun pullRepository(
+        repoId: String,
+        onProgress: (String) -> Unit = {},
+    ): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
         val userSettings = prefs.settings.first()
-        val (user, token) = resolveCredentials(repo, userSettings)
         val dir = File(repo.localPath)
-        val result = runCatching {
-            gitEngine.pull(dir, user, token)
-        }.getOrElse { err ->
-            GitSyncResult(false, message = err.message ?: "Pull failed", currentBranch = repo.currentBranch)
+        val result = executeWithGitHubTokenRetry(repo, userSettings) { user, token ->
+            runCatching {
+                gitEngine.pull(dir, user, token, onProgress)
+            }.getOrElse { err ->
+                GitSyncResult(false, message = err.message ?: "Pull failed", currentBranch = repo.currentBranch)
+            }
         }
         if (result.success && repo.linkedFolderUri.isNotBlank()) {
             runCatching { folderBridge.syncRepoToFolder(Uri.parse(repo.linkedFolderUri), dir) }
@@ -982,14 +995,19 @@ class GitNconnectRepository(private val context: Context) {
         return result
     }
 
-    suspend fun pushRepository(repoId: String): GitSyncResult {
+    suspend fun pushRepository(
+        repoId: String,
+        onProgress: (String) -> Unit = {},
+    ): GitSyncResult {
         val repo = repoDao.getById(repoId) ?: return GitSyncResult(false, message = "Repository not found")
         val userSettings = prefs.settings.first()
-        val (user, token) = resolveCredentials(repo, userSettings)
-        val result = runCatching {
-            gitEngine.push(File(repo.localPath), user, token)
-        }.getOrElse { err ->
-            GitSyncResult(false, message = err.message ?: "Push failed", currentBranch = repo.currentBranch)
+        val dir = File(repo.localPath)
+        val result = executeWithGitHubTokenRetry(repo, userSettings) { user, token ->
+            runCatching {
+                gitEngine.push(dir, user, token, onProgress)
+            }.getOrElse { err ->
+                GitSyncResult(false, message = err.message ?: "Push failed", currentBranch = repo.currentBranch)
+            }
         }
         val statusEnum = if (result.success) SyncStatus.SUCCESS else SyncStatus.ERROR
         val latestRepo = repoDao.getById(repo.id) ?: repo
@@ -1012,6 +1030,33 @@ class GitNconnectRepository(private val context: Context) {
             ),
         )
         return result
+    }
+
+    private suspend fun executeWithGitHubTokenRetry(
+        repo: RepositoryEntity,
+        userSettings: UserSettings,
+        action: suspend (user: String, token: String) -> GitSyncResult,
+    ): GitSyncResult {
+        val (user, token) = resolveCredentials(repo, userSettings)
+        val first = action(user, token)
+        if (first.success || !GitEngine.isAuthFailure(first.message)) {
+            return first
+        }
+        val usingCustomRepoToken = vault.getSecret(repo.credentialRef).isNotBlank()
+        val isGitHubRemote = repo.remoteUrl.contains("github.com", ignoreCase = true)
+        if (!isGitHubRemote || usingCustomRepoToken) {
+            return first
+        }
+        val refreshedToken = getValidGitHubToken(forceRefresh = true)
+        if (refreshedToken.isBlank()) {
+            _sessionExpired.value = true
+            return first
+        }
+        val retry = action(repo.username.ifBlank { userSettings.githubLogin }, refreshedToken)
+        if (!retry.success && GitEngine.isAuthFailure(retry.message)) {
+            _sessionExpired.value = true
+        }
+        return retry
     }
 
     private suspend fun resolveCredentials(repo: RepositoryEntity, userSettings: UserSettings): Pair<String, String> {

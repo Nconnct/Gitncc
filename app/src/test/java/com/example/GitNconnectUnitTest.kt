@@ -319,6 +319,79 @@ class GitNconnectUnitTest {
         )
     }
 
+    @Test
+    fun gitEngine_pushAndSync_handlesUntrackedRemoteEmptyRepoUncommittedAndMovedRemote() = runTest {
+        val engine = GitEngine()
+        val bareRemoteDir = tempFolder.newFolder("bare-origin.git")
+        org.eclipse.jgit.api.Git.init().setBare(true).setDirectory(bareRemoteDir).setInitialBranch("main").call().close()
+        val remoteUrl = bareRemoteDir.toURI().toString()
+
+        val localDir = tempFolder.newFolder("local-client-1")
+        engine.initRepository(
+            repoDir = localDir,
+            repoName = "push-test",
+            defaultBranch = "main",
+            createInitialCommit = true,
+            authorName = "Dev One",
+            authorEmail = "one@gitnconnect.local",
+            remoteUrl = remoteUrl,
+        )
+
+        // Before first push, upstream tracking ref does not exist yet — aheadCount must still be 1.
+        val beforeFirstPush = engine.getStatus(localDir)
+        assertEquals(1, beforeFirstPush.aheadCount)
+
+        // Sync against an empty remote must NOT abort on pull; it must push refs/heads/main.
+        val firstSync = engine.sync(localDir)
+        assertTrue("Expected first sync to succeed: ${firstSync.message}", firstSync.success)
+        assertTrue(firstSync.message.contains("Pushed"))
+
+        val afterFirstPush = engine.getStatus(localDir)
+        assertEquals(0, afterFirstPush.aheadCount)
+
+        // Staging changes without committing must NOT falsely report "Everything up to date".
+        engine.writeFileText(localDir, "app.txt", "hello world\n")
+        engine.stageAll(localDir)
+        val pushUncommitted = engine.push(localDir)
+        assertFalse(pushUncommitted.success)
+        assertTrue(pushUncommitted.message.contains("uncommitted"))
+
+        // Commit local change, then simulate another developer pushing a different file to origin/main.
+        engine.commit(localDir, "feat: add app.txt", "Dev One", "one@gitnconnect.local")
+
+        val otherDir = tempFolder.newFolder("local-client-2")
+        engine.cloneRepository(remoteUrl, otherDir)
+        engine.writeFileText(otherDir, "remote.txt", "from another device\n")
+        engine.stageAll(otherDir)
+        engine.commit(otherDir, "feat: add remote.txt", "Dev Two", "two@gitnconnect.local")
+        val otherPush = engine.push(otherDir)
+        assertTrue("Expected second client push to succeed: ${otherPush.message}", otherPush.success)
+
+        // Push from localDir should auto-pull remote.txt, merge cleanly, and push app.txt!
+        val progressUpdates = mutableListOf<String>()
+        val recoveredPush = engine.push(localDir, onProgress = { progressUpdates.add(it) })
+        assertTrue("Expected auto-recovered push to succeed: ${recoveredPush.message}", recoveredPush.success)
+        assertTrue(File(localDir, "remote.txt").exists())
+
+        // Verify bare remote now contains BOTH app.txt and remote.txt.
+        val verifyDir = tempFolder.newFolder("verify-clone")
+        engine.cloneRepository(remoteUrl, verifyDir)
+        assertTrue(File(verifyDir, "app.txt").exists())
+        assertTrue(File(verifyDir, "remote.txt").exists())
+
+        // Helper classification checks
+        assertTrue(GitEngine.isUnsupportedSshRemote("git@github.com:org/repo.git"))
+        assertTrue(GitEngine.isUnsupportedSshRemote("ssh://git@github.com/org/repo.git"))
+        assertFalse(GitEngine.isUnsupportedSshRemote("https://github.com/org/repo.git"))
+        assertTrue(
+            GitEngine.isRemoteMovedMessage(
+                "refs/heads/main: REJECTED_OTHER_REASON cannot lock ref 'refs/heads/main': is at abc but expected def",
+            ),
+        )
+        assertTrue(GitEngine.isAuthFailure("Push failed: GitHub authentication rejected."))
+        assertTrue(GitEngine.isAuthFailure("not authorized"))
+    }
+
     private fun buildTestGgufHeader(
         architecture: String,
         modelName: String,

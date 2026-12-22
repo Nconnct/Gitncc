@@ -6,15 +6,19 @@ import org.eclipse.jgit.api.CreateBranchCommand
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.ListBranchCommand
 import org.eclipse.jgit.api.ResetCommand
+import org.eclipse.jgit.api.errors.CheckoutConflictException
+import org.eclipse.jgit.api.errors.RefNotAdvertisedException
 import org.eclipse.jgit.diff.DiffFormatter
 import org.eclipse.jgit.diff.RawTextComparator
 import org.eclipse.jgit.lib.BranchTrackingStatus
 import org.eclipse.jgit.lib.ObjectId
 import org.eclipse.jgit.lib.PersonIdent
 import org.eclipse.jgit.lib.ProgressMonitor
+import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.revwalk.RevCommit
 import org.eclipse.jgit.revwalk.RevWalk
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder
+import org.eclipse.jgit.transport.RefSpec
 import org.eclipse.jgit.transport.RemoteRefUpdate
 import org.eclipse.jgit.transport.URIish
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
@@ -102,41 +106,103 @@ class GitEngine {
         repoDir: File,
         username: String = "",
         token: String = "",
+        onProgress: (String) -> Unit = {},
     ): GitSyncResult = withContext(Dispatchers.IO) {
         openGit(repoDir).use { git ->
-            val remote = git.repository.config.getString("remote", "origin", "url").orEmpty()
+            val branch = runCatching { git.repository.branch }.getOrNull() ?: "main"
+            val remote = git.repository.config.getString("remote", "origin", "url").orEmpty().trim()
             if (remote.isBlank()) {
                 return@withContext GitSyncResult(
                     success = false,
                     message = "No remote 'origin' configured for this repository.",
-                    currentBranch = git.repository.branch ?: "main",
+                    currentBranch = branch,
                 )
             }
+            if (isUnsupportedSshRemote(remote)) {
+                return@withContext GitSyncResult(
+                    success = false,
+                    message = "SSH remote URL detected. Switch remote URL to HTTPS (https://github.com/...) in History & Config.",
+                    currentBranch = branch,
+                )
+            }
+            pullInternal(git, username, token, branch, onProgress).first
+        }
+    }
+
+    private fun pullInternal(
+        git: Git,
+        username: String,
+        token: String,
+        branch: String,
+        onProgress: (String) -> Unit,
+    ): Pair<GitSyncResult, Boolean> {
+        return try {
+            val hasUpstream = git.repository.config.getString("branch", branch, "merge") != null
             val cmd = git.pull()
+                .setTimeout(120)
+                .setProgressMonitor(createThrottledProgressMonitor("Pulling", onProgress))
+            if (!hasUpstream) {
+                cmd.setRemote("origin").setRemoteBranchName(branch)
+            }
             buildCredentials(username, token)?.let { cmd.setCredentialsProvider(it) }
             val result = cmd.call()
             val mergeResult = result.mergeResult
             val conflicts = mergeResult?.conflicts?.keys?.toList().orEmpty()
             if (conflicts.isNotEmpty()) {
-                return@withContext GitSyncResult(
+                return GitSyncResult(
                     success = false,
                     hasConflicts = true,
                     message = "Merge conflicts in ${conflicts.size} file(s): ${conflicts.take(3).joinToString()}",
                     filesChanged = conflicts.size,
-                    currentBranch = git.repository.branch ?: "main",
-                )
+                    currentBranch = git.repository.branch ?: branch,
+                ) to false
             }
             val ok = result.isSuccessful
+            val mergeStatus = mergeResult?.mergeStatus
             val msg = if (ok) {
-                mergeResult?.mergeStatus?.toString() ?: "Pull completed"
+                mergeStatus?.toString() ?: "Pull completed"
             } else {
-                "Pull failed: ${mergeResult?.mergeStatus ?: "unknown error"}"
+                val statusStr = mergeStatus?.toString().orEmpty()
+                if (statusStr.contains("FAILED", ignoreCase = true) && !mergeResult?.failingPaths.isNullOrEmpty()) {
+                    "Pull blocked by local changes in ${mergeResult?.failingPaths?.size} file(s). Commit or stash them first."
+                } else {
+                    "Pull failed: ${mergeStatus ?: "unknown error"}"
+                }
             }
             GitSyncResult(
                 success = ok,
                 message = msg,
-                currentBranch = git.repository.branch ?: "main",
-            )
+                currentBranch = git.repository.branch ?: branch,
+            ) to false
+        } catch (e: RefNotAdvertisedException) {
+            GitSyncResult(
+                success = true,
+                message = "Remote branch '$branch' does not exist yet — ready to push.",
+                currentBranch = branch,
+            ) to true
+        } catch (e: CheckoutConflictException) {
+            val sample = e.conflictingPaths.take(3).joinToString()
+            GitSyncResult(
+                success = false,
+                hasConflicts = true,
+                message = "Local uncommitted changes conflict with remote in: $sample. Commit your changes first, then pull.",
+                filesChanged = e.conflictingPaths.size,
+                currentBranch = branch,
+            ) to false
+        } catch (e: Throwable) {
+            if (isMissingRemoteBranch(e)) {
+                GitSyncResult(
+                    success = true,
+                    message = "Remote branch '$branch' does not exist yet — ready to push.",
+                    currentBranch = branch,
+                ) to true
+            } else {
+                GitSyncResult(
+                    success = false,
+                    message = formatTransportError("Pull", e),
+                    currentBranch = branch,
+                ) to false
+            }
         }
     }
 
@@ -144,38 +210,167 @@ class GitEngine {
         repoDir: File,
         username: String = "",
         token: String = "",
+        onProgress: (String) -> Unit = {},
     ): GitSyncResult = withContext(Dispatchers.IO) {
         openGit(repoDir).use { git ->
-            val remote = git.repository.config.getString("remote", "origin", "url").orEmpty()
-            if (remote.isBlank()) {
-                return@withContext GitSyncResult(
-                    success = false,
-                    message = "No remote 'origin' configured.",
-                    currentBranch = git.repository.branch ?: "main",
+            pushInternal(
+                git = git,
+                username = username,
+                token = token,
+                allowRemoteMovedRetry = true,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    private fun pushInternal(
+        git: Git,
+        username: String,
+        token: String,
+        allowRemoteMovedRetry: Boolean,
+        onProgress: (String) -> Unit,
+    ): GitSyncResult {
+        val repo = git.repository
+        val fullBranch = runCatching { repo.fullBranch }.getOrNull().orEmpty()
+        val branch = runCatching { repo.branch }.getOrNull() ?: "main"
+        val remote = repo.config.getString("remote", "origin", "url").orEmpty().trim()
+        if (remote.isBlank()) {
+            return GitSyncResult(
+                success = false,
+                message = "No remote 'origin' configured. Set a GitHub HTTPS URL in History & Config.",
+                currentBranch = branch,
+            )
+        }
+        if (isUnsupportedSshRemote(remote)) {
+            return GitSyncResult(
+                success = false,
+                message = "SSH remote URL detected. Switch remote URL to HTTPS (https://github.com/...) in History & Config.",
+                currentBranch = branch,
+            )
+        }
+        if (!fullBranch.startsWith("refs/heads/")) {
+            return GitSyncResult(
+                success = false,
+                message = "HEAD is detached. Switch to a branch (e.g., main) before pushing.",
+                currentBranch = branch,
+            )
+        }
+
+        val pendingCount = runCatching {
+            val st = git.status().call()
+            st.added.size + st.changed.size + st.removed.size +
+                st.modified.size + st.missing.size + st.untracked.size + st.conflicting.size
+        }.getOrDefault(0)
+
+        val headId = runCatching { repo.resolve("HEAD") }.getOrNull()
+        if (headId == null) {
+            val msg = if (pendingCount > 0) {
+                "No commits yet — commit your $pendingCount pending change(s) first, then push."
+            } else {
+                "Repository has no commits yet to push."
+            }
+            return GitSyncResult(
+                success = false,
+                message = msg,
+                currentBranch = branch,
+            )
+        }
+
+        val refSpec = RefSpec("refs/heads/$branch:refs/heads/$branch")
+        val cmd = git.push()
+            .setRemote("origin")
+            .setRefSpecs(refSpec)
+            .setThin(true)
+            .setTimeout(180)
+            .setProgressMonitor(createThrottledProgressMonitor("Pushing", onProgress))
+        buildCredentials(username, token)?.let { cmd.setCredentialsProvider(it) }
+
+        val results = try {
+            cmd.call().toList()
+        } catch (e: Throwable) {
+            return GitSyncResult(
+                success = false,
+                message = formatTransportError("Push", e),
+                currentBranch = branch,
+            )
+        }
+
+        val updates = results.flatMap { it.remoteUpdates }
+        if (updates.isEmpty()) {
+            val msg = if (pendingCount > 0) {
+                "Nothing pushed — commit your $pendingCount pending change(s) first."
+            } else {
+                "No matching branch refs were returned by origin for '$branch'."
+            }
+            return GitSyncResult(
+                success = false,
+                message = msg,
+                currentBranch = branch,
+            )
+        }
+
+        val failed = updates.filter {
+            it.status != RemoteRefUpdate.Status.OK &&
+                it.status != RemoteRefUpdate.Status.UP_TO_DATE
+        }
+        if (failed.isNotEmpty()) {
+            val rawReason = failed.joinToString("; ") { "${it.remoteName}: ${it.status} ${it.message.orEmpty()}".trim() }
+            if (allowRemoteMovedRetry && isRemoteMovedMessage(rawReason)) {
+                onProgress("Remote updated — pulling latest changes before retry...")
+                val (pullRes, _) = pullInternal(git, username, token, branch, onProgress)
+                if (!pullRes.success) {
+                    return GitSyncResult(
+                        success = false,
+                        hasConflicts = pullRes.hasConflicts,
+                        message = "Remote '$branch' has newer commits and auto-pull stopped: ${pullRes.message}",
+                        filesChanged = pullRes.filesChanged,
+                        currentBranch = branch,
+                    )
+                }
+                onProgress("Retrying push to origin/$branch...")
+                return pushInternal(
+                    git = git,
+                    username = username,
+                    token = token,
+                    allowRemoteMovedRetry = false,
+                    onProgress = onProgress,
                 )
             }
-            val cmd = git.push()
-            buildCredentials(username, token)?.let { cmd.setCredentialsProvider(it) }
-            val results = cmd.call().toList()
-            val updates = results.flatMap { it.remoteUpdates }
-            val failed = updates.filter {
-                it.status != RemoteRefUpdate.Status.OK &&
-                    it.status != RemoteRefUpdate.Status.UP_TO_DATE
-            }
-            if (failed.isNotEmpty()) {
-                val reason = failed.joinToString("; ") { "${it.remoteName}: ${it.status} ${it.message.orEmpty()}" }
-                return@withContext GitSyncResult(
-                    success = false,
-                    message = reason,
-                    currentBranch = git.repository.branch ?: "main",
-                )
-            }
-            val pushedCount = updates.count { it.status == RemoteRefUpdate.Status.OK }
+            return GitSyncResult(
+                success = false,
+                message = formatPushFailureMessage(branch, rawReason),
+                currentBranch = branch,
+            )
+        }
+
+        val okUpdates = updates.filter { it.status == RemoteRefUpdate.Status.OK }
+        if (okUpdates.isNotEmpty()) {
+            ensureUpstreamTracking(repo, branch)
+            val pushedHead = okUpdates.firstOrNull { it.remoteName == "refs/heads/$branch" }?.newObjectId
+                ?: headId
+            updateRemoteTrackingRef(repo, branch, pushedHead)
+            return GitSyncResult(
+                success = true,
+                message = "Pushed to origin/$branch",
+                filesChanged = okUpdates.size,
+                currentBranch = branch,
+            )
+        }
+
+        // Status is UP_TO_DATE — warn clearly if user has uncommitted changes waiting locally.
+        return if (pendingCount > 0) {
+            GitSyncResult(
+                success = false,
+                message = "Nothing uploaded — you have $pendingCount uncommitted change(s). Commit them first (or tap Commit & Push).",
+                currentBranch = branch,
+            )
+        } else {
+            ensureUpstreamTracking(repo, branch)
             GitSyncResult(
                 success = true,
-                message = if (pushedCount > 0) "Pushed $pushedCount ref(s) to origin" else "Everything up to date",
-                filesChanged = pushedCount,
-                currentBranch = git.repository.branch ?: "main",
+                message = "Everything up to date on origin/$branch",
+                filesChanged = 0,
+                currentBranch = branch,
             )
         }
     }
@@ -184,6 +379,7 @@ class GitEngine {
         repoDir: File,
         username: String = "",
         token: String = "",
+        onProgress: (String) -> Unit = {},
     ): GitSyncResult = withContext(Dispatchers.IO) {
         val statusBefore = getStatusInternal(repoDir)
         if (statusBefore.remoteUrl.isBlank()) {
@@ -193,28 +389,29 @@ class GitEngine {
                 currentBranch = statusBefore.currentBranch,
             )
         }
-        val pullResult = pull(repoDir, username, token)
+        val remoteBranchMissing: Boolean
+        val pullResult = openGit(repoDir).use { git ->
+            val (res, missing) = pullInternal(git, username, token, statusBefore.currentBranch, onProgress)
+            remoteBranchMissing = missing
+            res
+        }
         if (!pullResult.success) return@withContext pullResult
 
         val statusAfterPull = getStatusInternal(repoDir)
-        if (statusAfterPull.aheadCount > 0) {
-            val firstPush = push(repoDir, username, token)
-            if (firstPush.success) return@withContext firstPush
-            // Auto-recover once when the remote branch moved during push (e.g. concurrent commit / stale ref).
-            val msg = firstPush.message.lowercase()
-            if (msg.contains("cannot lock ref") || msg.contains("nonfastforward") || msg.contains("rejected_nonfastforward")) {
-                val retryPull = pull(repoDir, username, token)
-                if (!retryPull.success) return@withContext retryPull
-                return@withContext push(repoDir, username, token)
-            }
-            return@withContext firstPush
+        val hasLocalCommit = openGit(repoDir).use { it.repository.resolve("HEAD") != null }
+        val hasTrackingRef = openGit(repoDir).use {
+            it.repository.resolve("refs/remotes/origin/${statusAfterPull.currentBranch}") != null
+        }
+
+        if (hasLocalCommit && (statusAfterPull.aheadCount > 0 || remoteBranchMissing || !hasTrackingRef)) {
+            return@withContext push(repoDir, username, token, onProgress)
         }
         GitSyncResult(
             success = true,
             message = if (statusAfterPull.isClean) {
-                "Synced with origin (${statusAfterPull.currentBranch})"
+                "Synced with origin/${statusAfterPull.currentBranch}"
             } else {
-                "Pulled remote; ${statusAfterPull.totalPendingCount} local change(s) ready to commit"
+                "Pulled remote; ${statusAfterPull.totalPendingCount} local change(s) ready to commit & push"
             },
             filesChanged = pullResult.filesChanged,
             currentBranch = statusAfterPull.currentBranch,
@@ -244,6 +441,14 @@ class GitEngine {
             }
             val conflicts = status.conflicting.sorted()
             val tracking = runCatching { BranchTrackingStatus.of(repo, branch) }.getOrNull()
+            val computedAhead = when {
+                tracking != null -> tracking.aheadCount
+                remoteUrl.isNotBlank() &&
+                    repo.resolve("HEAD") != null &&
+                    repo.resolve("refs/remotes/origin/$branch") == null ->
+                    runCatching { git.log().setMaxCount(99).call().count() }.getOrDefault(0)
+                else -> 0
+            }
 
             val (hasLfs, hasCrypt) = inspectGitAttributes(repoDir)
 
@@ -254,7 +459,7 @@ class GitEngine {
                 staged = staged,
                 unstaged = unstaged,
                 conflicts = conflicts,
-                aheadCount = tracking?.aheadCount ?: 0,
+                aheadCount = computedAhead,
                 behindCount = tracking?.behindCount ?: 0,
                 hasLfsFilter = hasLfs,
                 hasCryptFilter = hasCrypt,
@@ -658,14 +863,168 @@ class GitEngine {
         return Git(repository)
     }
 
+    private fun ensureUpstreamTracking(repo: Repository, branch: String) {
+        runCatching {
+            val cfg = repo.config
+            val currentRemote = cfg.getString("branch", branch, "remote")
+            val currentMerge = cfg.getString("branch", branch, "merge")
+            var changed = false
+            if (currentRemote.isNullOrBlank()) {
+                cfg.setString("branch", branch, "remote", "origin")
+                changed = true
+            }
+            if (currentMerge.isNullOrBlank()) {
+                cfg.setString("branch", branch, "merge", "refs/heads/$branch")
+                changed = true
+            }
+            if (cfg.getString("remote", "origin", "fetch").isNullOrBlank()) {
+                cfg.setString("remote", "origin", "fetch", "+refs/heads/*:refs/remotes/origin/*")
+                changed = true
+            }
+            if (changed) cfg.save()
+        }
+    }
+
+    private fun updateRemoteTrackingRef(repo: Repository, branch: String, objectId: ObjectId?) {
+        if (objectId == null || objectId == ObjectId.zeroId()) return
+        runCatching {
+            val refUpdate = repo.updateRef("refs/remotes/origin/$branch")
+            refUpdate.setNewObjectId(objectId)
+            refUpdate.forceUpdate()
+        }
+    }
+
+    private fun createThrottledProgressMonitor(
+        defaultPrefix: String,
+        onProgress: (String) -> Unit,
+    ): ProgressMonitor {
+        var currentTitle = defaultPrefix
+        var total = 0
+        var done = 0
+        var lastEmitMs = 0L
+
+        fun emit(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMs < 150L) return
+            lastEmitMs = now
+            val text = if (total > 0) {
+                val pct = ((done.toLong() * 100L) / total.toLong()).coerceIn(0L, 100L)
+                "$currentTitle: $pct% ($done/$total)"
+            } else {
+                currentTitle
+            }
+            onProgress(text)
+        }
+
+        return object : ProgressMonitor {
+            override fun start(totalTasks: Int) {}
+            override fun beginTask(title: String?, totalWork: Int) {
+                currentTitle = title?.takeIf { it.isNotBlank() } ?: defaultPrefix
+                total = totalWork.coerceAtLeast(0)
+                done = 0
+                emit(force = true)
+            }
+            override fun update(completed: Int) {
+                done += completed
+                emit(force = false)
+            }
+            override fun endTask() {}
+            override fun isCancelled(): Boolean = false
+        }
+    }
+
+    private fun formatTransportError(action: String, err: Throwable): String {
+        val raw = generateSequence<Throwable>(err) { it.cause }
+            .mapNotNull { it.message?.takeIf { msg -> msg.isNotBlank() } }
+            .lastOrNull()
+            ?: err.message
+            ?: "$action failed"
+        val lower = raw.lowercase()
+        return when {
+            isAuthFailure(raw) -> "$action failed: GitHub authentication rejected. Reconnect your account or check token repo permissions."
+            lower.contains("repository not found") || lower.contains("404") ->
+                "$action failed: Repository not found or your token does not have access."
+            lower.contains("timeout") || lower.contains("timed out") ->
+                "$action timed out. Try again on a stable connection or skip large build/cache folders."
+            lower.contains("unrelated histories") || lower.contains("no common ancestor") ->
+                "$action failed: Local and remote branches have unrelated histories."
+            else -> "$action failed: $raw"
+        }
+    }
+
+    private fun formatPushFailureMessage(branch: String, rawReason: String): String {
+        val lower = rawReason.lowercase()
+        return when {
+            lower.contains("cannot lock ref") || lower.contains("nonfastforward") || lower.contains("rejected_nonfastforward") ->
+                "Push rejected: remote '$branch' has newer commits. Pull first, resolve any conflicts, then push again."
+            lower.contains("protected branch") ->
+                "Push rejected: '$branch' is a protected branch on GitHub."
+            lower.contains("large file") || lower.contains("exceeds github's file size limit") ->
+                "Push rejected: a file exceeds GitHub's 100 MB limit."
+            lower.contains("workflow") && lower.contains("scope") ->
+                "Push rejected: your GitHub token needs the 'workflow' permission to push .github/workflows files."
+            else -> rawReason
+        }
+    }
+
     private fun buildCredentials(
         username: String,
         token: String,
     ): UsernamePasswordCredentialsProvider? {
         if (token.isBlank() && username.isBlank()) return null
-        val user = username.ifBlank {
-            if (token.startsWith("ghu_") || token.startsWith("gho_")) "x-access-token" else "git"
+        val cleanToken = token.trim()
+        val user = when {
+            cleanToken.startsWith("ghu_") -> "x-access-token"
+            username.isNotBlank() -> username.trim()
+            cleanToken.startsWith("gho_") ||
+                cleanToken.startsWith("ghp_") ||
+                cleanToken.startsWith("github_pat_") -> "x-access-token"
+            else -> "git"
         }
-        return UsernamePasswordCredentialsProvider(user, token)
+        return UsernamePasswordCredentialsProvider(user, cleanToken)
+    }
+
+    companion object {
+        fun isUnsupportedSshRemote(url: String): Boolean {
+            val trimmed = url.trim().lowercase()
+            return trimmed.startsWith("git@") || trimmed.startsWith("ssh://")
+        }
+
+        fun isRemoteMovedMessage(message: String): Boolean {
+            val lower = message.lowercase()
+            return lower.contains("cannot lock ref") ||
+                lower.contains("nonfastforward") ||
+                lower.contains("rejected_nonfastforward") ||
+                lower.contains("rejected_remote_changed") ||
+                lower.contains("fetch first") ||
+                lower.contains("tip of your current branch is behind")
+        }
+
+        fun isMissingRemoteBranch(error: Throwable): Boolean {
+            if (error is RefNotAdvertisedException) return true
+            val msg = generateSequence<Throwable>(error) { it.cause }
+                .mapNotNull { it.message }
+                .joinToString(" ")
+                .lowercase()
+            return msg.contains("couldn't find remote ref") ||
+                msg.contains("remote ref does not exist") ||
+                msg.contains("does not advertise ref") ||
+                msg.contains("remote does not have ref")
+        }
+
+        fun isAuthFailure(messageOrError: String): Boolean {
+            val lower = messageOrError.lowercase()
+            return lower.contains("not authorized") ||
+                lower.contains("authentication failed") ||
+                lower.contains("authentication rejected") ||
+                lower.contains("authentication not supported") ||
+                lower.contains("invalid username or password") ||
+                lower.contains("could not read password") ||
+                lower.contains("http 401") ||
+                lower.contains("http 403") ||
+                lower.contains("401 unauthorized") ||
+                lower.contains("403 forbidden") ||
+                lower.contains("bad credentials")
+        }
     }
 }

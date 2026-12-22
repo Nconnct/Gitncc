@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Difference
@@ -100,6 +101,8 @@ fun WorkspaceChangesTab(
     onUpdateCommitMessage: (String) -> Unit,
     onDraftCommitWithAi: () -> Unit,
     onCommit: (String) -> Unit,
+    onCommitAndPush: (String) -> Unit = {},
+    onPush: () -> Unit = {},
     onInspectDiff: (String?) -> Unit,
     onClearDiff: () -> Unit,
 ) {
@@ -203,6 +206,54 @@ fun WorkspaceChangesTab(
             }
         }
 
+        if (status != null && status.aheadCount > 0 && repo.remoteUrl.isNotBlank()) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Column {
+                                Text(
+                                    text = "${status.aheadCount} commit(s) ready to push",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = "Upload local commits to origin/${status.currentBranch}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = onPush,
+                            enabled = !state.isBusy,
+                            modifier = Modifier.testTag("push_ahead_banner_button"),
+                        ) {
+                            Text("Push")
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -217,6 +268,7 @@ fun WorkspaceChangesTab(
                         Text("Commit Changes", style = MaterialTheme.typography.titleMedium)
                         FilledTonalButton(
                             onClick = onDraftCommitWithAi,
+                            enabled = !state.isBusy,
                             modifier = Modifier.testTag("draft_ai_commit_button"),
                         ) {
                             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -243,16 +295,16 @@ fun WorkspaceChangesTab(
                     ) {
                         OutlinedButton(
                             onClick = { onInspectDiff(null) },
-                            enabled = status != null && !status.isClean,
+                            enabled = !state.isBusy && status != null && !status.isClean,
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(Icons.Rounded.Difference, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Full Diff")
                         }
-                        Button(
+                        FilledTonalButton(
                             onClick = { onCommit(state.draftCommitMessage) },
-                            enabled = state.draftCommitMessage.isNotBlank() && status != null && !status.isClean,
+                            enabled = !state.isBusy && state.draftCommitMessage.isNotBlank() && status != null && !status.isClean,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("commit_submit_button"),
@@ -260,6 +312,28 @@ fun WorkspaceChangesTab(
                             Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Commit")
+                        }
+                    }
+
+                    if (repo.remoteUrl.isNotBlank() && status != null && !status.isClean) {
+                        Button(
+                            onClick = { onCommitAndPush(state.draftCommitMessage) },
+                            enabled = !state.isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("commit_and_push_button"),
+                        ) {
+                            Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (state.draftCommitMessage.isNotBlank()) {
+                                    "Commit & Push to ${status.currentBranch}"
+                                } else {
+                                    "Auto-Commit & Push to ${status.currentBranch}"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }

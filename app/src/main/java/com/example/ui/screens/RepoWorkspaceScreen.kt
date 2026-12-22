@@ -75,6 +75,7 @@ fun RepoWorkspaceScreen(
     onUpdateCommitMessage: (String) -> Unit,
     onDraftCommitWithAi: () -> Unit,
     onCommit: (String) -> Unit,
+    onCommitAndPush: (String) -> Unit = {},
     onInspectDiff: (String?) -> Unit,
     onClearDiff: () -> Unit,
     onNavigateDirectory: (String) -> Unit,
@@ -145,12 +146,14 @@ fun RepoWorkspaceScreen(
                     if (repo != null) {
                         IconButton(
                             onClick = onPull,
+                            enabled = !state.isBusy,
                             modifier = Modifier.testTag("workspace_pull_button"),
                         ) {
                             Icon(Icons.Rounded.ArrowDownward, contentDescription = "Pull")
                         }
                         IconButton(
                             onClick = onPush,
+                            enabled = !state.isBusy,
                             modifier = Modifier.testTag("workspace_push_button"),
                         ) {
                             Icon(Icons.Rounded.ArrowUpward, contentDescription = "Push")
@@ -171,6 +174,7 @@ fun RepoWorkspaceScreen(
                         }
                         FilledTonalButton(
                             onClick = { onSyncNow(repo.id) },
+                            enabled = !state.isBusy,
                             modifier = Modifier
                                 .padding(end = 8.dp)
                                 .testTag("workspace_sync_button"),
@@ -284,6 +288,8 @@ fun RepoWorkspaceScreen(
                                 onUpdateCommitMessage = onUpdateCommitMessage,
                                 onDraftCommitWithAi = onDraftCommitWithAi,
                                 onCommit = onCommit,
+                                onCommitAndPush = onCommitAndPush,
+                                onPush = onPush,
                                 onInspectDiff = onInspectDiff,
                                 onClearDiff = onClearDiff,
                             )

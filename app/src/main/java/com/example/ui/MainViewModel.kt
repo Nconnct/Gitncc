@@ -1111,10 +1111,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncRepoNow(repoId: String) {
         viewModelScope.launch {
-            val result = repository.syncRepository(repoId)
+            val isActive = _workspace.value.repo?.id == repoId
+            if (isActive) {
+                _workspace.update { it.copy(isBusy = true, busyMessage = "Syncing with origin...") }
+            }
+            val result = repository.syncRepository(repoId) { progressText ->
+                if (_workspace.value.repo?.id == repoId) {
+                    _workspace.update { it.copy(isBusy = true, busyMessage = progressText) }
+                }
+            }
             emitMessage(result.message)
             if (_workspace.value.repo?.id == repoId) {
-                loadWorkspace(repoId)
+                val activeRepo = _workspace.value.repo
+                if (activeRepo != null) {
+                    refreshWorkspaceInternal(activeRepo, skipLinkedFolderSync = true)
+                } else {
+                    loadWorkspace(repoId)
+                }
             }
         }
     }
@@ -1184,9 +1197,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val repo = _workspace.value.repo ?: return
         viewModelScope.launch {
             _workspace.update { it.copy(isBusy = true, busyMessage = "Pulling from origin...") }
-            val res = repository.pullRepository(repo.id)
+            val res = repository.pullRepository(repo.id) { progressText ->
+                _workspace.update { it.copy(isBusy = true, busyMessage = progressText) }
+            }
             emitMessage(res.message)
-            refreshWorkspaceInternal(repo)
+            refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
         }
     }
 
@@ -1194,9 +1209,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val repo = _workspace.value.repo ?: return
         viewModelScope.launch {
             _workspace.update { it.copy(isBusy = true, busyMessage = "Pushing to origin...") }
-            val res = repository.pushRepository(repo.id)
+            val res = repository.pushRepository(repo.id) { progressText ->
+                _workspace.update { it.copy(isBusy = true, busyMessage = progressText) }
+            }
             emitMessage(res.message)
-            refreshWorkspaceInternal(repo)
+            refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
         }
     }
 
@@ -1249,7 +1266,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _workspace.update { it.copy(isBusy = true, busyMessage = "Creating commit...") }
             runCatching {
-                val status = repository.getStatus(repo)
+                val status = repository.getStatus(repo, skipLinkedFolderSync = true)
                 if (status.staged.isEmpty() && status.unstaged.isNotEmpty()) {
                     repository.stageAll(repo)
                 }
@@ -1262,7 +1279,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 emitMessage(err.message ?: "Commit failed")
             }
-            refreshWorkspaceInternal(repo)
+            refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
+        }
+    }
+
+    fun commitAndPushChanges(message: String) {
+        val repo = _workspace.value.repo ?: return
+        viewModelScope.launch {
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Preparing commit & push...") }
+            val commitRes = runCatching {
+                val status = repository.getStatus(repo, skipLinkedFolderSync = true)
+                if (status.isClean && status.aheadCount == 0) {
+                    return@runCatching null
+                }
+                if (status.isClean && status.aheadCount > 0) {
+                    return@runCatching null
+                }
+                if (status.staged.isEmpty() && status.unstaged.isNotEmpty()) {
+                    _workspace.update { it.copy(isBusy = true, busyMessage = "Staging changes...") }
+                    repository.stageAll(repo)
+                }
+                val finalMessage = message.trim().ifBlank {
+                    runCatching { repository.draftCommitMessage(repo) }
+                        .getOrElse { "chore: update ${repo.name}" }
+                }
+                _workspace.update { it.copy(isBusy = true, busyMessage = "Creating commit...") }
+                repository.commit(repo, finalMessage)
+            }
+
+            if (commitRes.isFailure) {
+                emitMessage(commitRes.exceptionOrNull()?.message ?: "Commit failed")
+                refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
+                return@launch
+            }
+
+            val commitInfo = commitRes.getOrNull()
+            if (commitInfo != null) {
+                _workspace.update {
+                    it.copy(draftCommitMessage = "", activeDiffText = "", activeDiffPath = null)
+                }
+            }
+
+            _workspace.update { it.copy(isBusy = true, busyMessage = "Pushing to origin...") }
+            val pushRes = repository.pushRepository(repo.id) { progressText ->
+                _workspace.update { it.copy(isBusy = true, busyMessage = progressText) }
+            }
+            val combinedMsg = when {
+                commitInfo != null && pushRes.success -> "Committed ${commitInfo.shortSha} • ${pushRes.message}"
+                commitInfo != null && !pushRes.success -> "Committed ${commitInfo.shortSha}, but push failed: ${pushRes.message}"
+                else -> pushRes.message
+            }
+            emitMessage(combinedMsg)
+            refreshWorkspaceInternal(repo, skipLinkedFolderSync = true)
         }
     }
 

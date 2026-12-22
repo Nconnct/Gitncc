@@ -575,6 +575,7 @@ fun GitNconnectAppShell(viewModel: MainViewModel) {
                     onUpdateCommitMessage = viewModel::updateDraftCommitMessage,
                     onDraftCommitWithAi = viewModel::draftCommitMessageWithAi,
                     onCommit = viewModel::commitChanges,
+                    onCommitAndPush = viewModel::commitAndPushChanges,
                     onInspectDiff = viewModel::inspectWorkingDiff,
                     onClearDiff = viewModel::clearWorkingDiff,
                     onNavigateDirectory = viewModel::navigateDirectory,
