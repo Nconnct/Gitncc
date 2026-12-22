@@ -188,6 +188,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activePendingDeviceFlow: PendingDeviceFlowRecord? = null
     private var pendingOAuthState: String? = null
     private var isCompletingDeviceFlow: Boolean = false
+    private val deviceFlowWakeUp = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private var lastDevicePollAtMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -347,6 +349,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun resumeDeviceFlowPolling(record: PendingDeviceFlowRecord, pollImmediately: Boolean) {
         if (isCompletingDeviceFlow) return
         activePendingDeviceFlow = record
+        // If the polling loop is already active for this exact device code, wake it instead of
+        // cancelling an in-flight HTTP request that might be carrying an access_token.
+        if (deviceFlowJob?.isActive == true && _githubState.value.activeDeviceCode?.deviceCode == record.deviceCode) {
+            if (pollImmediately) {
+                deviceFlowWakeUp.trySend(Unit)
+            }
+            return
+        }
         deviceFlowJob?.cancel()
         _githubState.update {
             it.copy(
@@ -366,14 +376,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         deviceFlowJob = viewModelScope.launch {
-            var intervalMs = record.intervalSeconds.coerceAtLeast(5) * 1000L
+            var currentRecord = record
+            var intervalMs = currentRecord.intervalSeconds.coerceAtLeast(5) * 1000L
             var firstPass = pollImmediately
-            while (System.currentTimeMillis() < record.expiresAtMs) {
+            while (System.currentTimeMillis() < currentRecord.expiresAtMs) {
                 if (!firstPass) {
-                    delay(intervalMs)
+                    kotlinx.coroutines.withTimeoutOrNull(intervalMs) {
+                        deviceFlowWakeUp.receive()
+                    }
+                    // Respect a small cooldown after wake-up so rapid taps don't spam slow_down.
+                    val elapsed = System.currentTimeMillis() - lastDevicePollAtMs
+                    if (elapsed < 1_500L) {
+                        delay(1_500L - elapsed)
+                    }
                 }
                 firstPass = false
-                when (val result = repository.pollGitHubDeviceToken(record.clientId, record.deviceCode)) {
+                lastDevicePollAtMs = System.currentTimeMillis()
+                _githubState.update {
+                    if (it.activeDeviceCode != null) {
+                        it.copy(deviceFlowStatusText = "Checking GitHub authorization...")
+                    } else it
+                }
+                when (val result = repository.pollGitHubDeviceToken(currentRecord.clientId, currentRecord.deviceCode)) {
                     is DevicePollResult.Authorized -> {
                         isCompletingDeviceFlow = true
                         _githubState.update {
@@ -383,7 +407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 deviceFlowStatusText = "Finishing GitHub sign-in...",
                             )
                         }
-                        val signInRes = repository.completeOAuthSignIn(result.token, record.clientId)
+                        val signInRes = repository.completeOAuthSignIn(result.token, currentRecord.clientId)
                         activePendingDeviceFlow = null
                         isCompletingDeviceFlow = false
                         signInRes.onSuccess { user ->
@@ -402,7 +426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }.onFailure { err ->
                             val transient = GitHubApiClient.isTransientNetworkError(err)
                             val msg = if (transient) {
-                                "Authorization saved! Network paused while loading your profile — tap Refresh once online."
+                                "Authorization saved! Network paused while loading your profile — it will finish automatically once online."
                             } else {
                                 err.message ?: "GitHub sign-in failed"
                             }
@@ -427,17 +451,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is DevicePollResult.SlowDown -> {
                         val nextSec = result.intervalSeconds.coerceAtLeast(6)
                         intervalMs = nextSec * 1000L
-                        val updated = record.copy(intervalSeconds = nextSec)
-                        activePendingDeviceFlow = updated
+                        currentRecord = currentRecord.copy(intervalSeconds = nextSec)
+                        activePendingDeviceFlow = currentRecord
                         repository.updatePendingDeviceFlowInterval(nextSec)
                         _githubState.update {
                             it.copy(deviceFlowStatusText = "Waiting for GitHub (checking every ${nextSec}s)...")
                         }
                     }
                     is DevicePollResult.TransientError -> {
-                        // Do NOT cancel when returning from Chrome Custom Tab!
+                        // Do NOT cancel when returning from Chrome Custom Tab or on slow mobile data!
                         _githubState.update {
-                            it.copy(deviceFlowStatusText = "Reconnecting to check GitHub sign-in...")
+                            it.copy(deviceFlowStatusText = "Slow network — retrying GitHub check...")
                         }
                     }
                     is DevicePollResult.FatalError -> {
@@ -468,18 +492,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Called automatically from MainActivity.onResume() and the manual "Check now" button. */
+    /** Called automatically from MainActivity.onResume() and the manual "Check Login" button. */
     fun pollDeviceFlowImmediately() {
         if (isCompletingDeviceFlow) return
         val pending = activePendingDeviceFlow
         if (pending != null && System.currentTimeMillis() < pending.expiresAtMs) {
-            resumeDeviceFlowPolling(pending, pollImmediately = true)
+            if (deviceFlowJob?.isActive == true && _githubState.value.activeDeviceCode?.deviceCode == pending.deviceCode) {
+                deviceFlowWakeUp.trySend(Unit)
+            } else {
+                resumeDeviceFlowPolling(pending, pollImmediately = true)
+            }
             return
         }
         viewModelScope.launch {
             if (settings.value.githubLogin.isBlank()) {
+                // If token was already saved earlier during a slow/dropped /user fetch, finish login now.
+                if (repository.hasGitHubSession()) {
+                    repository.refreshGitHubUserScopes().onSuccess {
+                        _githubState.update { it.copy(error = null, sessionExpired = false) }
+                        refreshGitHubRepos()
+                    }
+                    return@launch
+                }
                 val saved = repository.pendingDeviceFlow.first()
-                if (saved != null) {
+                if (saved != null && System.currentTimeMillis() < saved.expiresAtMs) {
                     resumeDeviceFlowPolling(saved, pollImmediately = true)
                 }
             }
@@ -1153,14 +1189,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Active Repository Workspace ---
 
     fun loadWorkspace(repoId: String) {
+        if (_workspace.value.repo?.id == repoId && _workspace.value.isBusy) return
         viewModelScope.launch {
-            _workspace.update { it.copy(isBusy = true, busyMessage = "Loading workspace...") }
             val repo = repository.getRepository(repoId)
             if (repo == null) {
                 _workspace.value = RepoWorkspaceUiState()
                 return@launch
             }
-            refreshWorkspaceInternal(repo, keepCurrentPath = true)
+            _workspace.update {
+                it.copy(
+                    repo = if (it.repo?.id == repoId) it.repo else repo,
+                    isBusy = true,
+                    busyMessage = "Loading workspace...",
+                )
+            }
+            // Never run a full linked-folder SAF scan just to open a workspace —
+            // mirror linked phone folders only on explicit Sync so large repos open instantaneously.
+            refreshWorkspaceInternal(repo, keepCurrentPath = true, skipLinkedFolderSync = true)
         }
     }
 

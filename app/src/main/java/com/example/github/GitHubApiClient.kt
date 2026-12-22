@@ -116,6 +116,7 @@ class GitHubApiClient {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     suspend fun fetchAuthenticatedUser(token: String): Result<GitHubUser> = withContext(Dispatchers.IO) {

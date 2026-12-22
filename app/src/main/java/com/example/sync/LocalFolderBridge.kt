@@ -72,6 +72,7 @@ private data class SafDocEntry(
     val isDirectory: Boolean,
     val mimeType: String,
     val sizeBytes: Long,
+    val lastModifiedMs: Long = 0L,
 )
 
 /**
@@ -386,17 +387,35 @@ class LocalFolderBridge(private val context: Context) {
      * Mirrors edits, additions, and deletions made in the user's phone storage folder
      * into the local Git working tree using streaming IO & SHA-256.
      */
-    suspend fun syncFolderToRepo(treeUri: Uri, repoDir: File): FolderSyncSummary =
+    suspend fun syncFolderToRepo(
+        treeUri: Uri,
+        repoDir: File,
+        onProgress: (String) -> Unit = {},
+    ): FolderSyncSummary =
         withContext(Dispatchers.IO) {
             val previousState = loadMirrorState(repoDir)
-            val safFiles = listSafFiles(treeUri)
+            val safeSyncedAt = (previousState.lastSyncedAt - MTIME_SAFETY_WINDOW_MS).coerceAtLeast(0L)
+            onProgress("Scanning linked folder...")
+            val safFiles = listSafTreeEntriesParallel(treeUri, onProgress)
+                .filterValues { !it.isDirectory }
             val repoFiles = listRepoFiles(repoDir)
 
             var copiedToRepo = 0
             var deletedFromRepo = 0
+            var checked = 0
+            val total = safFiles.size
+            var lastReportMs = 0L
 
             // 1. Copy new or changed files from SAF folder -> Git working tree
             for ((relPath, safEntry) in safFiles) {
+                currentCoroutineContext().ensureActive()
+                checked++
+                val now = System.currentTimeMillis()
+                if (checked == 1 || checked == total || now - lastReportMs >= PROGRESS_THROTTLE_MS) {
+                    lastReportMs = now
+                    onProgress("Checking folder $checked/$total...")
+                }
+
                 runCatching {
                     // Skip stray '<name>.<ext>.txt' SAF artifacts when '<name>.<ext>' is already tracked in repo
                     if (relPath.endsWith(".txt", ignoreCase = true) && !repoFiles.containsKey(relPath)) {
@@ -408,6 +427,20 @@ class LocalFolderBridge(private val context: Context) {
                     val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, safEntry.documentId)
                     val repoFile = safeResolve(repoDir, relPath)
                     val prev = previousState.files[relPath]
+
+                    // Fast path: unchanged since last sync based on size + mtime safety window
+                    if (prev != null &&
+                        repoFile.exists() &&
+                        repoFile.isFile &&
+                        safEntry.sizeBytes >= 0L &&
+                        safEntry.sizeBytes == prev.sizeBytes &&
+                        repoFile.length() == prev.sizeBytes &&
+                        safeSyncedAt > 0L &&
+                        safEntry.lastModifiedMs > 0L &&
+                        safEntry.lastModifiedMs <= safeSyncedAt
+                    ) {
+                        return@runCatching
+                    }
 
                     // Fast path: if file doesn't exist in repo yet, stream-copy directly with zero hashing overhead
                     if (!repoFile.exists() && prev == null) {
@@ -435,6 +468,7 @@ class LocalFolderBridge(private val context: Context) {
 
             // 2. Delete files in Git working tree that were deleted from the SAF folder
             for ((relPath, prevSnap) in previousState.files) {
+                currentCoroutineContext().ensureActive()
                 if (!safFiles.containsKey(relPath)) {
                     val repoFile = repoFiles[relPath]
                     if (repoFile != null && repoFile.exists()) {
@@ -458,26 +492,60 @@ class LocalFolderBridge(private val context: Context) {
      * Mirrors new/updated/deleted files from the Git working tree back to the phone folder
      * and records the unified mirror snapshot in `.git/gitnconnect_mirror.json`.
      */
-    suspend fun syncRepoToFolder(treeUri: Uri, repoDir: File): FolderSyncSummary =
+    suspend fun syncRepoToFolder(
+        treeUri: Uri,
+        repoDir: File,
+        onProgress: (String) -> Unit = {},
+    ): FolderSyncSummary =
         withContext(Dispatchers.IO) {
             val previousState = loadMirrorState(repoDir)
-            val safEntries = listSafTreeEntries(treeUri)
+            val safeSyncedAt = (previousState.lastSyncedAt - MTIME_SAFETY_WINDOW_MS).coerceAtLeast(0L)
+            onProgress("Scanning linked folder...")
+            val safEntries = listSafTreeEntriesParallel(treeUri, onProgress)
             val safFiles = safEntries.filterValues { !it.isDirectory }
             val repoFiles = listRepoFiles(repoDir)
 
             var copiedToFolder = 0
             var deletedFromFolder = 0
+            var processed = 0
+            val total = repoFiles.size
+            var lastReportMs = 0L
             val nextSnapshot = linkedMapOf<String, MirrorFileSnapshot>()
             val dirCache = hashMapOf<String, String>()
             dirCache[""] = DocumentsContract.getTreeDocumentId(treeUri)
 
             // 1. Copy repo files -> SAF folder if new or changed (and repair stray *.ext.txt duplicates)
             for ((relPath, repoFile) in repoFiles) {
+                currentCoroutineContext().ensureActive()
+                processed++
+                val now = System.currentTimeMillis()
+                if (processed == 1 || processed == total || now - lastReportMs >= PROGRESS_THROTTLE_MS) {
+                    lastReportMs = now
+                    onProgress("Mirroring $processed/$total to folder...")
+                }
+
                 runCatching {
-                    val repoHash = sha256File(repoFile)
                     val repoSize = repoFile.length()
-                    nextSnapshot[relPath] = MirrorFileSnapshot(sha256 = repoHash, sizeBytes = repoSize)
                     val existingSaf = safFiles[relPath]
+                    val prev = previousState.files[relPath]
+
+                    // Fast path: reuse snapshot and skip re-hashing when both sides are unchanged since last sync
+                    if (existingSaf != null &&
+                        prev != null &&
+                        existingSaf.sizeBytes >= 0L &&
+                        existingSaf.sizeBytes == repoSize &&
+                        repoSize == prev.sizeBytes &&
+                        safeSyncedAt > 0L &&
+                        existingSaf.lastModifiedMs > 0L &&
+                        existingSaf.lastModifiedMs <= safeSyncedAt &&
+                        repoFile.lastModified() in 1L..safeSyncedAt
+                    ) {
+                        nextSnapshot[relPath] = prev
+                        return@runCatching
+                    }
+
+                    val repoHash = sha256File(repoFile)
+                    nextSnapshot[relPath] = MirrorFileSnapshot(sha256 = repoHash, sizeBytes = repoSize)
 
                     if (existingSaf == null) {
                         val strayTxtPath = "$relPath.txt"
@@ -518,6 +586,7 @@ class LocalFolderBridge(private val context: Context) {
 
             // 2. Delete files from SAF folder that were removed in the repo since last sync
             for (relPath in previousState.files.keys) {
+                currentCoroutineContext().ensureActive()
                 if (!repoFiles.containsKey(relPath)) {
                     val existingSaf = safFiles[relPath]
                     if (existingSaf != null) {
@@ -613,56 +682,83 @@ class LocalFolderBridge(private val context: Context) {
         return total
     }
 
-    private fun listSafFiles(treeUri: Uri): Map<String, SafDocEntry> {
-        return listSafTreeEntries(treeUri).filterValues { !it.isDirectory }
-    }
-
-    private fun listSafTreeEntries(treeUri: Uri): Map<String, SafDocEntry> {
-        val result = linkedMapOf<String, SafDocEntry>()
-        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        walkSafDirectory(treeUri, rootDocId, "", emptySet(), result)
-        return result
-    }
-
-    private fun walkSafDirectory(
+    private suspend fun listSafTreeEntriesParallel(
         treeUri: Uri,
-        parentDocId: String,
-        prefix: String,
-        skipDirNames: Set<String>,
-        out: MutableMap<String, SafDocEntry>,
-    ) {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        onProgress: (String) -> Unit = {},
+    ): Map<String, SafDocEntry> = coroutineScope {
+        val result = ConcurrentHashMap<String, SafDocEntry>()
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val dirChannel = Channel<Pair<String, String>>(Channel.UNLIMITED)
+        val pendingDirs = AtomicInteger(1)
+        val discovered = AtomicInteger(0)
+        val lastReportMs = AtomicLong(0L)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
             DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
-        runCatching {
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                if (idIdx < 0 || nameIdx < 0 || mimeIdx < 0) return@use
 
-                while (cursor.moveToNext()) {
-                    val docId = cursor.getString(idIdx) ?: continue
-                    val name = cursor.getString(nameIdx) ?: continue
-                    if (name == ".git") continue
-                    val mime = cursor.getString(mimeIdx).orEmpty()
-                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
-                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                    if (isDir && skipDirNames.contains(name)) continue
-                    val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
-                    out[relPath] = SafDocEntry(docId, relPath, isDir, mime, size)
-                    if (isDir) {
-                        walkSafDirectory(treeUri, docId, relPath, skipDirNames, out)
+        dirChannel.trySend(rootDocId to "")
+
+        try {
+            val scanners = List(PARALLEL_SCAN_WORKERS) {
+                launch(Dispatchers.IO) {
+                    for ((parentDocId, prefix) in dirChannel) {
+                        currentCoroutineContext().ensureActive()
+                        try {
+                            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                            runCatching {
+                                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                                    if (idIdx < 0 || nameIdx < 0 || mimeIdx < 0) return@use
+
+                                    while (cursor.moveToNext()) {
+                                        currentCoroutineContext().ensureActive()
+                                        val docId = cursor.getString(idIdx) ?: continue
+                                        val name = cursor.getString(nameIdx) ?: continue
+                                        if (name == ".git") continue
+                                        val mime = cursor.getString(mimeIdx).orEmpty()
+                                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else -1L
+                                        val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                                        val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                                        val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                                        result[relPath] = SafDocEntry(docId, relPath, isDir, mime, size, lastMod)
+                                        if (isDir) {
+                                            pendingDirs.incrementAndGet()
+                                            dirChannel.trySend(docId to relPath)
+                                        } else {
+                                            val count = discovered.incrementAndGet()
+                                            val now = System.currentTimeMillis()
+                                            val prev = lastReportMs.get()
+                                            if (now - prev >= PROGRESS_THROTTLE_MS && lastReportMs.compareAndSet(prev, now)) {
+                                                onProgress("Scanning linked folder ($count files)...")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (pendingDirs.decrementAndGet() == 0) {
+                                dirChannel.close()
+                            }
+                        }
                     }
                 }
             }
+            scanners.forEach { it.join() }
+        } finally {
+            dirChannel.close()
         }
+        result
     }
+
+
 
     private fun ensureSafDirectory(
         treeUri: Uri,
@@ -846,6 +942,7 @@ class LocalFolderBridge(private val context: Context) {
         private const val PARALLEL_SCAN_WORKERS = 6
         private const val PARALLEL_COPY_WORKERS = 8
         private const val PROGRESS_THROTTLE_MS = 140L
+        private const val MTIME_SAFETY_WINDOW_MS = 2_000L
 
         val HEAVY_BUILD_DIRS = setOf(
             "node_modules",

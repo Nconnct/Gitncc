@@ -14,6 +14,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -658,7 +660,21 @@ fun GitHubSignInCard(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Code copied to clipboard! Paste in GitHub & tap Continue:", style = MaterialTheme.typography.labelMedium)
-                            Text(activeCode.userCode, style = MaterialTheme.typography.headlineMedium)
+                            Text(
+                                activeCode.userCode,
+                                style = MaterialTheme.typography.headlineMedium,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(activeCode.userCode))
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Code copied",
+                                            android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                    .testTag("github_device_code_text"),
+                            )
                             if (githubState.deviceFlowStatusText.isNotBlank()) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,

@@ -34,6 +34,7 @@ import org.eclipse.jgit.treewalk.filter.PathFilter
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.OutputStream
 
 class GitEngine {
 
@@ -170,8 +171,9 @@ class GitEngine {
                 mergeStatus?.toString() ?: "Pull completed"
             } else {
                 val statusStr = mergeStatus?.toString().orEmpty()
-                if (statusStr.contains("FAILED", ignoreCase = true) && !mergeResult?.failingPaths.isNullOrEmpty()) {
-                    "Pull blocked by local changes in ${mergeResult?.failingPaths?.size} file(s). Commit or stash them first."
+                val failingPaths = mergeResult?.failingPaths
+                if (statusStr.contains("FAILED", ignoreCase = true) && !failingPaths.isNullOrEmpty()) {
+                    "Pull blocked by local changes in ${failingPaths.size} file(s). Commit or stash them first."
                 } else {
                     "Pull failed: ${mergeStatus ?: "unknown error"}"
                 }
@@ -263,11 +265,15 @@ class GitEngine {
             )
         }
 
-        val pendingCount = runCatching {
-            val st = git.status().call()
-            st.added.size + st.changed.size + st.removed.size +
-                st.modified.size + st.missing.size + st.untracked.size + st.conflicting.size
-        }.getOrDefault(0)
+        tuneRepoForLargePush(repo)
+
+        val pendingCount by lazy {
+            runCatching {
+                val st = git.status().call()
+                st.added.size + st.changed.size + st.removed.size +
+                    st.modified.size + st.missing.size + st.untracked.size + st.conflicting.size
+            }.getOrDefault(0)
+        }
 
         val headId = runCatching { repo.resolve("HEAD") }.getOrNull()
         if (headId == null) {
@@ -288,7 +294,7 @@ class GitEngine {
             .setRemote("origin")
             .setRefSpecs(refSpec)
             .setThin(true)
-            .setTimeout(180)
+            .setTimeout(PUSH_TIMEOUT_SECONDS)
             .setProgressMonitor(createThrottledProgressMonitor("Pushing", onProgress))
         buildCredentials(username, token)?.let { cmd.setCredentialsProvider(it) }
 
@@ -642,6 +648,22 @@ class GitEngine {
         }
     }
 
+    private fun tuneRepoForLargePush(repo: Repository) {
+        runCatching {
+            val cfg = repo.config
+            var changed = false
+            if (cfg.getString("core", null, "compression") == null) {
+                cfg.setInt("core", null, "compression", 1)
+                changed = true
+            }
+            if (cfg.getString("pack", null, "threads") == null) {
+                cfg.setInt("pack", null, "threads", 2)
+                changed = true
+            }
+            if (changed) cfg.save()
+        }
+    }
+
     suspend fun stageAll(repoDir: File) = withContext(Dispatchers.IO) {
         openGit(repoDir).use { git ->
             disableFileModeIfNeeded(git.repository)
@@ -775,12 +797,15 @@ class GitEngine {
         withContext(Dispatchers.IO) {
             openGit(repoDir).use { git ->
                 val repo = git.repository
-                val out = ByteArrayOutputStream()
+                val isSingleFile = !filePath.isNullOrBlank()
+                val out = BoundedDiffOutputStream(if (isSingleFile) MAX_SINGLE_DIFF_BYTES else MAX_FULL_DIFF_BYTES)
+                var totalDiffCount = 0
+                var shownDiffCount = 0
                 DiffFormatter(out).use { formatter ->
                     formatter.setRepository(repo)
                     formatter.setDiffComparator(RawTextComparator.DEFAULT)
-                    formatter.isDetectRenames = true
-                    if (!filePath.isNullOrBlank()) {
+                    formatter.isDetectRenames = isSingleFile
+                    if (isSingleFile) {
                         formatter.pathFilter = PathFilter.create(filePath)
                     }
                     val headId: ObjectId? = repo.resolve("HEAD^{tree}")
@@ -796,14 +821,29 @@ class GitEngine {
                     } else {
                         formatter.scan(CanonicalTreeParser(), workingTree)
                     }
-                    formatter.format(diffs)
+                    totalDiffCount = diffs.size
+                    if (!isSingleFile && totalDiffCount in 1..RENAME_DETECT_FILE_LIMIT) {
+                        formatter.isDetectRenames = true
+                    }
+                    val toFormat = if (isSingleFile) diffs else diffs.take(MAX_FULL_DIFF_FILES)
+                    for (entry in toFormat) {
+                        if (out.truncated) break
+                        formatter.format(entry)
+                        shownDiffCount++
+                    }
                 }
-                val diffText = out.toString(Charsets.UTF_8.name())
+                val diffText = buildString {
+                    append(out.toUtf8String())
+                    if (!isSingleFile && (totalDiffCount > shownDiffCount || out.truncated)) {
+                        appendLine()
+                        append("... Diff preview truncated (showing first $shownDiffCount of $totalDiffCount changed files, max ${MAX_FULL_DIFF_BYTES / 1024} KB). Tap an individual file to inspect it.")
+                    }
+                }
                 if (diffText.isNotBlank()) {
                     diffText
                 } else {
                     // Fallback for untracked files so user can inspect new file content
-                    if (!filePath.isNullOrBlank()) {
+                    if (isSingleFile) {
                         val file = safeResolve(repoDir, filePath)
                         if (file.exists() && file.isFile) {
                             val lines = file.readLines().take(120)
@@ -821,6 +861,7 @@ class GitEngine {
                         val untracked = status.untracked.sorted().take(5)
                         buildString {
                             untracked.forEach { path ->
+                                if (length >= MAX_FULL_DIFF_BYTES) return@forEach
                                 val f = safeResolve(repoDir, path)
                                 if (f.exists() && f.isFile && f.length() < 64_000) {
                                     val lines = f.readLines().take(60)
@@ -842,11 +883,13 @@ class GitEngine {
             val commitId = repo.resolve(sha) ?: return@withContext ""
             RevWalk(repo).use { revWalk ->
                 val commit = revWalk.parseCommit(commitId)
-                val out = ByteArrayOutputStream()
+                val out = BoundedDiffOutputStream(MAX_COMMIT_DIFF_BYTES)
+                var totalDiffCount = 0
+                var shownDiffCount = 0
                 DiffFormatter(out).use { formatter ->
                     formatter.setRepository(repo)
                     formatter.setDiffComparator(RawTextComparator.DEFAULT)
-                    formatter.isDetectRenames = true
+                    formatter.isDetectRenames = false
                     val reader = repo.newObjectReader()
                     reader.use {
                         val newTree = CanonicalTreeParser().apply { reset(reader, commit.tree.id) }
@@ -856,12 +899,56 @@ class GitEngine {
                             oldTree.reset(reader, parent.tree.id)
                         }
                         val diffs = formatter.scan(oldTree, newTree)
-                        formatter.format(diffs)
+                        totalDiffCount = diffs.size
+                        if (totalDiffCount in 1..RENAME_DETECT_FILE_LIMIT) {
+                            formatter.isDetectRenames = true
+                        }
+                        for (entry in diffs.take(MAX_COMMIT_DIFF_FILES)) {
+                            if (out.truncated) break
+                            formatter.format(entry)
+                            shownDiffCount++
+                        }
                     }
                 }
-                out.toString(Charsets.UTF_8.name())
+                buildString {
+                    append(out.toUtf8String())
+                    if (totalDiffCount > shownDiffCount || out.truncated) {
+                        appendLine()
+                        append("... Commit diff preview truncated (showing first $shownDiffCount of $totalDiffCount changed files, max ${MAX_COMMIT_DIFF_BYTES / 1024} KB).")
+                    }
+                }
             }
         }
+    }
+
+    private class BoundedDiffOutputStream(private val maxBytes: Int) : OutputStream() {
+        private val buffer = ByteArrayOutputStream()
+        var truncated: Boolean = false
+            private set
+
+        override fun write(b: Int) {
+            if (buffer.size() >= maxBytes) {
+                truncated = true
+                return
+            }
+            buffer.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            val remaining = maxBytes - buffer.size()
+            if (remaining <= 0) {
+                truncated = true
+                return
+            }
+            if (len > remaining) {
+                buffer.write(b, off, remaining)
+                truncated = true
+            } else {
+                buffer.write(b, off, len)
+            }
+        }
+
+        fun toUtf8String(): String = buffer.toString(Charsets.UTF_8.name())
     }
 
     suspend fun getBranches(repoDir: File): List<GitBranchInfo> = withContext(Dispatchers.IO) {
@@ -1135,6 +1222,14 @@ class GitEngine {
     }
 
     companion object {
+        private const val PUSH_TIMEOUT_SECONDS = 300
+        private const val MAX_FULL_DIFF_BYTES = 256 * 1024
+        private const val MAX_COMMIT_DIFF_BYTES = 512 * 1024
+        private const val MAX_SINGLE_DIFF_BYTES = 512 * 1024
+        private const val MAX_FULL_DIFF_FILES = 40
+        private const val MAX_COMMIT_DIFF_FILES = 60
+        private const val RENAME_DETECT_FILE_LIMIT = 100
+
         fun isUnsupportedSshRemote(url: String): Boolean {
             val trimmed = url.trim().lowercase()
             return trimmed.startsWith("git@") || trimmed.startsWith("ssh://")

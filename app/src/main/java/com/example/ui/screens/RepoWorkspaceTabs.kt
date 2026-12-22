@@ -167,7 +167,10 @@ fun WorkspaceChangesTab(
                         }
                     }
                     if (hasLinkedFolder) {
-                        FilledTonalButton(onClick = onSyncNow) {
+                        FilledTonalButton(
+                            onClick = onSyncNow,
+                            enabled = !state.isBusy,
+                        ) {
                             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Sync")

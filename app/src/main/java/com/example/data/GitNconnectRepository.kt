@@ -873,17 +873,24 @@ class GitNconnectRepository(private val context: Context) {
         // 1. Mirror changes from user's local storage folder -> Git working tree
         if (repo.linkedFolderUri.isNotBlank()) {
             val uri = Uri.parse(repo.linkedFolderUri)
-            val summary = runCatching { folderBridge.syncFolderToRepo(uri, dir) }.getOrNull()
+            val summary = runCatching { folderBridge.syncFolderToRepo(uri, dir, onProgress) }.getOrNull()
             folderToRepoChanges = summary?.totalChanges ?: 0
         }
 
         // 2. Auto-commit local/folder changes when enabled
+        onProgress("Checking repository status...")
         val preSyncStatus = runCatching { gitEngine.getStatus(dir) }.getOrNull()
         if (repo.autoCommitOnSync && preSyncStatus != null && !preSyncStatus.isClean && preSyncStatus.conflicts.isEmpty()) {
             runCatching {
                 onProgress("Auto-committing ${preSyncStatus.totalPendingCount} change(s)...")
-                gitEngine.stageAll(dir)
-                val diff = gitEngine.getWorkingTreeDiff(dir)
+                if (preSyncStatus.unstaged.isNotEmpty()) {
+                    gitEngine.stageAll(dir)
+                }
+                val diff = if (preSyncStatus.totalPendingCount > LARGE_DIFF_FILE_THRESHOLD) {
+                    ""
+                } else {
+                    gitEngine.getWorkingTreeDiff(dir)
+                }
                 val autoMsg = if (repo.linkedFolderName.isNotBlank()) {
                     "${LocalDiffIntelligence.generateCommitMessage(preSyncStatus, diff)} (${repo.linkedFolderName})"
                 } else {
@@ -909,7 +916,7 @@ class GitNconnectRepository(private val context: Context) {
         var repoToFolderChanges = 0
         if (result.success && repo.linkedFolderUri.isNotBlank()) {
             val uri = Uri.parse(repo.linkedFolderUri)
-            val summary = runCatching { folderBridge.syncRepoToFolder(uri, dir) }.getOrNull()
+            val summary = runCatching { folderBridge.syncRepoToFolder(uri, dir, onProgress) }.getOrNull()
             repoToFolderChanges = summary?.totalChanges ?: 0
         }
 
@@ -1435,8 +1442,12 @@ class GitNconnectRepository(private val context: Context) {
     fun hasAiKey(provider: AiProviderEntity): Boolean = vault.hasSecret(provider.apiKeyRef)
 
     suspend fun draftCommitMessage(repo: RepositoryEntity): String {
-        val status = getStatus(repo)
-        val diff = getWorkingDiff(repo)
+        val status = getStatus(repo, skipLinkedFolderSync = true)
+        val diff = if (status.totalPendingCount > LARGE_DIFF_FILE_THRESHOLD) {
+            ""
+        } else {
+            getWorkingDiff(repo)
+        }
         return LocalDiffIntelligence.generateCommitMessage(status, diff)
     }
 
@@ -1525,5 +1536,6 @@ class GitNconnectRepository(private val context: Context) {
         private const val KEY_GITHUB_REFRESH_TOKEN = "global_github_oauth_refresh_token"
         private const val KEY_GITHUB_CLIENT_SECRET = "global_github_oauth_client_secret"
         private const val TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000L
+        private const val LARGE_DIFF_FILE_THRESHOLD = 100
     }
 }
